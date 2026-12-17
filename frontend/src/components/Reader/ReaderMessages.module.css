@@ -1,0 +1,84 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/* 阅读器消息窗口：控件行的兄弟节点、绝对定位（不进入控件行 flex 布局）。
+   锚定方式与卷信息浮窗同一套——自控件行上缘向上展开、右缘与控件行右缘对齐；
+   宽度取浮层宽度（= 控件行宽度）的固定比例（50%）；不设最大高度，随消息条数增长。
+   层叠：与控件行同层（--z-chrome），低于模态层 */
+.window {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: 50%;
+  z-index: var(--z-chrome);
+  pointer-events: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background-color: var(--reader-chrome-bg);
+  border: 1px solid var(--reader-chrome-border);
+  border-radius: var(--reader-chrome-border-radius);
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+}
+
+/* 单条消息：三列（内容 / 状态 / 详情按钮），内容占满剩余宽度、后两列贴右缘 */
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+/* 消息内容列：可换行，占满剩余宽度 */
+.text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* 状态列：呈现状态代码值对应文案 */
+.status {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+/* 详情按钮列（第三列）：仅在该条携带详情时渲染。图标按钮——自身不参与行基线对齐
+   （按行竖向居中），不牵动内容列与状态列的基线对齐 */
+.detailBtn {
+  flex-shrink: 0;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  line-height: 0;
+  cursor: pointer;
+}
+
+/* 详情图标：随消息窗口字号（--reader-chrome-font-size）伸缩；尺寸由调用方给定 */
+.detailIcon {
+  width: 1em;
+  height: 1em;
+  display: block;
+}
+
+/* 详情弹窗容器：本组件挂在控件行浮层容器内，该容器整体不接收指针事件，此处重新开启并
+   透传给其内 Overlay 遮罩（同卷信息浮窗做法）；自身无可见内容、不占布局空间
+   （Overlay 遮罩与面板均为 fixed 定位、脱出本容器） */
+.detailLayer {
+  pointer-events: auto;
+}
+
+/* 详情弹窗内容：文本保留换行，任意呈现内容按原样呈现 */
+.detail {
+  white-space: pre-wrap;
+  word-break: break-word;
+}

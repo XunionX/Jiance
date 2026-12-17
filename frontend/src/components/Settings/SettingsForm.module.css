@@ -1,0 +1,144 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * 设置表单行式渲染。
+ * 几何规格：
+ * - 行：label 列固定 164px 内部右对齐（过长可换行）+ 控件列 flex:1，select/text/number width:100% 填满；
+ * - 对齐分两层：盒子层（控件盒）右缘贴盒缘线 L；墨迹层（select 自绘箭头 / number 框内单位字）右缘 = L − var(--row-right-inset)；
+ * - 自绘箭头等一律以本模块类选择器实现，不改动 global.css / variables.css，不影响其他页面的 select/input。
+ */
+
+.rows {
+  /* 墨迹层统一内缩深度；variables.css 不可动，故在模块根声明，经 CSS 自定义属性继承覆盖整棵子树 */
+  --row-right-inset: 8px;
+
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+  border-radius: var(--border-radius-sm);
+  padding: 0 8px;
+  margin: 0 -8px; /* hover 高亮铺满行宽，内容右缘与分区标题/分隔线右缘对齐 */
+}
+
+.row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+/* label 列固定宽：按最长 label「页面缓存上限（内存大小）」12 全角字 ≈156px @13px 取 164px；
+   文字内部右对齐；过长按 CJK 正常断行换行，行高自适应（line-height 1.5 继承自 body） */
+.rowLabel {
+  width: 164px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 13px;
+  color: var(--color-text-primary);
+}
+
+/* 控件列占剩余全部空间，控件在其中左对齐 */
+.rowCtl {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+/* select：width 100% 填满控件列；自绘箭头（appearance:none + 内联 SVG chevron，
+   端点 0.75~7.25 + 圆头 0.75 → 墨迹充满 8×8 viewBox，图像右缘 = 墨迹右缘）；
+   background-origin: border-box 使定位以盒缘为基准 → 箭头墨迹右缘 = L − 8px（墨迹线）；
+   右侧 padding 加大避免选项文字压箭头 */
+.selectFill {
+  composes: inputLike from global;
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: calc(var(--row-right-inset) + 10px);
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpath d='M0.75 2.375 L4 5.625 L7.25 2.375' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right var(--row-right-inset) center;
+  background-origin: border-box;
+}
+
+/* text：width 100% 填满控件列 */
+.textInput {
+  composes: inputLike from global;
+  width: 100%;
+}
+
+/* 路径字段：只展示已选路径，目录选择与清除经显式按钮完成 */
+.pathCtl {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pathText {
+  composes: inputLike from global;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pathActions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.pathBtn {
+  composes: inputLike from global;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pathBtn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* number：框内 suffix 模式——wrapper 相对定位占满控件列，input width 100%；
+   有单位时 input 右侧预留宽度（单位字宽 + 内缩 + 间隙），避免数值压住单位字 */
+.numSuffix {
+  position: relative;
+  flex: 1;
+  display: flex;
+}
+
+.numberInput {
+  composes: inputLike from global;
+  width: 100%;
+}
+
+.numSuffix.hasUnit .numberInput {
+  padding-right: calc(var(--row-right-inset) + 28px);
+}
+
+/* 单位字：灰色小字绝对定位于输入框内部右侧、垂直居中，不占输入框外宽度 */
+.unitIn {
+  position: absolute;
+  right: var(--row-right-inset);
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.checkbox {
+  composes: checkboxBase from global;
+  accent-color: var(--color-accent); /* 勾选色统一为 accent 蓝 */
+}

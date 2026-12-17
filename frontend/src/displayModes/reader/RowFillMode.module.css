@@ -1,0 +1,36 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.container {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  gap: 2px;
+}
+
+.row {
+  display: flex;
+  flex-shrink: 0;
+  gap: 2px;
+  /* 缩放行图片高度 < 行高时垂直居中；非缩放行图片仍撑满行高，视觉不变 */
+  align-items: center;
+}
+
+/* 行间分隔线：非首行顶部 3px 半透明白粗线（rgba(255,255,255,0.16)），
+   阅读器纯黑背景（#000）下清晰可见、中性不刺眼；
+   以 box-shadow 实现：阴影不参与布局——行 div 高度（内联 rowHeight，随视口/
+   行数变化）、行间 gap、图片渲染尺寸/位置计算均不受影响；
+   首行无顶部分隔线（相邻选择器只命中非首行） */
+.row + .row {
+  box-shadow: 0 -3px 0 rgba(255, 255, 255, 0.16);
+}
+
+.page {
+  width: auto;
+  flex-shrink: 0;
+  /* 高度由行内 style 动态传入：非缩放行 100%（行高），缩放行 scaledH px */
+}

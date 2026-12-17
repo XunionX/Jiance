@@ -1,0 +1,90 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--color-bg-overlay);
+}
+
+.panel {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+}
+
+.label {
+  font-size: 12px;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+.input {
+  width: 80px;
+  height: 32px;
+  font-size: 14px;
+  text-align: center;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-primary);
+  border: 1px solid var(--color-border);
+  outline: none;
+  padding: 0 8px;
+  box-sizing: border-box;
+}
+
+.input:focus {
+  border-color: var(--color-accent);
+}
+
+/* Hide spinner */
+.input::-webkit-inner-spin-button,
+.input::-webkit-outer-spin-button {
+  display: none;
+  margin: 0;
+}
+
+.suffix {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.startButton {
+  padding: 4px 14px;
+  font-size: 12px;
+  border-radius: var(--border-radius-sm);
+  background-color: var(--color-accent);
+  color: #fff;
+  border: none;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.startButton:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+}
+
+.startButton:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

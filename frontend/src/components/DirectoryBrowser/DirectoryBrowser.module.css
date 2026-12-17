@@ -1,0 +1,105 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.pathBar {
+  font-size: 13px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: var(--border-radius-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--border-radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  user-select: none;
+}
+
+.item:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.icon {
+  flex-shrink: 0;
+  font-size: 14px;
+}
+
+.sectionLabel {
+  font-size: 11px;
+  padding: 6px 8px 4px;
+  color: var(--color-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.divider {
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.08);
+  margin: 4px 0;
+}
+
+.rootsRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 8px 8px;
+}
+
+.rootChip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--border-radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  user-select: none;
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.rootChip:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.statusText {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  padding: 12px 0;
+  text-align: center;
+}
+
+.footer {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.cancelBtn {
+  composes: btnGhost from global;
+  padding: 4px 12px;
+  font-size: 13px;
+}
+
+.confirmBtn {
+  composes: btnAccent from global;
+  padding: 4px 12px;
+  font-size: 13px;
+}

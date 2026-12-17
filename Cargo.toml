@@ -1,0 +1,4 @@
+[workspace]
+members = ["backend"]
+exclude = ["launcher/tauri"]
+resolver = "2"

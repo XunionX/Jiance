@@ -1,0 +1,273 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.container {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 65vh;
+}
+
+/* ---- 工具栏 ---- */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.searchInput {
+  flex: 1;
+  min-width: 120px;
+  height: 34px;
+  padding: 7px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  font-size: 14px;
+  outline: none;
+}
+
+.searchInput:focus {
+  border-color: var(--color-accent);
+}
+
+.searchInput::placeholder {
+  color: var(--color-text-secondary);
+}
+
+.select {
+  height: 34px;
+  padding: 7px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+}
+
+.select:focus {
+  border-color: var(--color-accent);
+}
+
+.addBtn {
+  height: 34px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: var(--color-accent);
+  color: #fff;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.addBtn:hover {
+  opacity: 0.9;
+}
+
+/* ---- 表格 ---- */
+
+.tableWrap {
+  overflow-y: auto;
+  flex: 1;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.table th {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  font-weight: 600;
+  font-size: 13px;
+  position: sticky;
+  top: 0;
+  background: var(--color-bg-primary);
+}
+
+.table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.colType {
+  width: 90px;
+}
+
+.colName {
+  flex: 1;
+}
+
+.colActions {
+  width: 160px;
+  text-align: right;
+}
+
+.actionsCell {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.nameCell {
+  font-weight: 500;
+}
+
+.nameDisabled {
+  text-decoration: line-through;
+  opacity: 0.5;
+}
+
+/* ---- 类型徽标 ---- */
+
+.typeBadge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-weight: 600;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+
+.typeBadge.typePath {
+  background: #d3e3fd;
+  color: #1a56db;
+}
+
+.typeBadge.typeBracket {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.typeBadge.typeManual {
+  background: #d1fae5;
+  color: #047857;
+}
+
+/* ---- 操作按钮 ---- */
+
+.actionBtn {
+  padding: 4px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  font-size: 13px;
+  margin-left: 6px;
+}
+
+.actionBtn:hover {
+  background: var(--color-bg-hover);
+}
+
+.dangerBtn {
+  color: #e74c3c;
+  border-color: #e74c3c;
+}
+
+.dangerBtn:hover {
+  background: rgba(231, 76, 60, 0.1);
+}
+
+/* ---- Overlay 表单样式 ---- */
+
+.formInput {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  font-size: 14px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.formInput:focus {
+  border-color: var(--color-accent);
+}
+
+.formActions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.formCancelBtn {
+  composes: btnGhost from global;
+  padding: 4px 12px;
+  font-size: 13px;
+}
+
+.formConfirmBtn {
+  composes: btnAccent from global;
+  padding: 4px 12px;
+  font-size: 13px;
+}
+
+.formActions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---- 重新计算弹窗 ---- */
+
+.recomputeList {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.recomputeItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.recomputeItem input {
+  cursor: pointer;
+}
+
+.recomputeResults {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recomputeResultLine {
+  font-size: 13px;
+  color: var(--color-text-primary);
+}
+
+/* ---- 空状态 ---- */
+
+.empty {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}

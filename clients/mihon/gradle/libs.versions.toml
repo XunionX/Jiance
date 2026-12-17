@@ -1,0 +1,14 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[versions]
+android-gradle = "9.5.2"
+kotlin = "2.4.21"
+
+[libraries]
+android-gradle = { module = "com.android.tools.build:gradle", version.ref = "android-gradle" }
+kotlin-gradle = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "android-gradle" }

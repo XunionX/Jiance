@@ -1,0 +1,74 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/* 译文图层：铺满图片的像素宿主，位置与尺寸一律按原图像素给出；呈现时为命中层——铺满整图，
+   点击由本层消费、自身无动作，不向下传递 */
+.layer {
+  position: absolute;
+  inset: 0;
+}
+
+/* 单元覆盖框：按单元覆盖范围定位；形状层按单元轮廓裁剪，文本层不裁剪（居中、字号由单元内形状反推） */
+.box {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
+  color: #111;
+  line-height: 1.15;
+  opacity: 0;
+  animation: translationFadeIn 0.18s ease forwards;
+}
+
+@keyframes translationFadeIn {
+  to {
+    opacity: 1;
+  }
+}
+
+/* 覆盖形状层：背景贴合单元轮廓（多边形裁剪），遮住原文并保证可读 */
+.shape {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.92);
+  border-radius: 3px;
+}
+
+/* 按形状填充的文本片段：绝对定位在对应覆盖形状上、居中、形状裁剪兜底；
+   字号由单元全部形状的可替换范围反推（内联 fontSize），行距与容量估算保持一致 */
+.segment {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* 片段内的文本块：断行由容量估算保证装得下，此处只兜底换行与断词 */
+.text {
+  padding: 1px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: center;
+}
+
+/* 竖排区域：自右向左成列，贴近日文竖排排布；
+   文本块撑满框高，使换列以框高为界。
+   字体优先取自带竖排度量的 CJK 字体：个别系统字体缺竖排度量时汉字会在竖排下叠印
+   （横排不受影响），列内兜底字体保证竖排可用 */
+.vertical {
+  writing-mode: vertical-rl;
+  font-family: 'Noto Sans CJK SC', 'Noto Sans JP', 'Microsoft YaHei', 'PingFang SC',
+    'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'IPAGothic', 'WenQuanYi Zen Hei Mono', sans-serif;
+}
+
+/* 覆盖范围核对层：把各单元覆盖多边形描边叠加在图片上、与像素宿主等大（用户单位即原图像素）；
+   纯叠加，随译文层一起呈现 */
+.coverage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}

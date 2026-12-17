@@ -1,0 +1,63 @@
+/target/
+/backend/target/
+/frontend/node_modules/
+/frontend/dist/
+/mock-dist/
+/launcher/tauri/dist-desktop/
+.env
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+.DS_Store
+thumbs.db
+
+# e2e (Playwright)
+/e2e/node_modules/
+/e2e/test-results/
+/e2e/playwright-report/
+
+# agent 专用工作区（agent-dev / agent 测试 / 调试用，禁止污染用户数据）
+/.agent-workspace/
+
+# tauri（launcher/tauri，Windows 桌面壳）：tauri 构建生成的 schema
+/launcher/tauri/gen/
+/launcher/tauri/target/
+
+# agent 代码级隔离 workspace（git worktree，每个任务一个；.env 随 worktree 删除）
+/.agent-workspaces/
+
+# IDE / Editor
+.vscode/
+.zed/
+.idea/
+*.iml
+.vs/
+*.swp
+*.swo
+*~
+.settings/
+.project
+.classpath
+*.sublime-project
+*.sublime-workspace
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+
+# 发布包
+/release/
+
+# TS 增量构建产物
+*.tsbuildinfo
+
+# addlicense 工具二进制（make init 自动下载）
+/tools/addlicense/
+
+# 训练样例
+training-sample/

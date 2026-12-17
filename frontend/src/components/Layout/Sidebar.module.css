@@ -1,0 +1,109 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.sidebar {
+  position: fixed;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: var(--sidebar-width);
+  background-color: var(--color-bg-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: var(--sidebar-top-margin);
+  border-left: 1px solid var(--color-border);
+  z-index: var(--z-chrome);
+}
+
+.button {
+  position: relative;
+  width: var(--sidebar-cell-size);
+  height: var(--sidebar-cell-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--sidebar-border-radius);
+  margin: 4px 0;
+  transition: background-color 0.15s ease;
+}
+
+/* 侧栏主体图标：28×28 内联 SVG（24×24 viewBox、stroke 2、圆端圆角）；颜色由图标自带默认色 */
+.button svg {
+  width: 28px;
+  height: 28px;
+}
+
+.scanControl {
+  position: relative;
+  display: flex;
+  width: var(--sidebar-cell-size);
+  height: var(--sidebar-cell-size);
+  margin: 4px 0;
+}
+
+.scanControl .button {
+  margin: 0;
+}
+
+.scanMenu {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--sidebar-border-radius);
+  background-color: var(--color-bg-secondary);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.scanMenuItem {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--sidebar-border-radius);
+  transition: background-color 0.15s ease;
+}
+
+.scanMenuItem svg {
+  width: 24px;
+  height: 24px;
+}
+
+.scanMenuItem:not(:disabled):hover {
+  background-color: var(--sidebar-hover-dark);
+}
+
+.scanMenuItem:not(:disabled):active {
+  background-color: var(--sidebar-pressed-dark);
+}
+
+.scanMenuItem:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.button:hover {
+  background-color: var(--sidebar-hover-dark);
+}
+
+.button:active {
+  background-color: var(--sidebar-pressed-dark);
+}
+
+.button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.spacer {
+  flex: 1;
+}

@@ -1,0 +1,54 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "jiance-desktop"
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# 独立 crate：空表确保任何目录布局下自成 cargo workspace
+[workspace]
+
+# 可执行文件名即交付名（中文「简册」）：Windows 交叉构建直接产出 简册.exe。
+# tauri 的 mainBinaryName 仅在 tauri-cli 下改名，本项目以 cargo 直接构建，
+# 故以 bin name（而非 package name）决定产物文件名。
+[[bin]]
+name = "简册"
+path = "src/main.rs"
+
+[dependencies]
+# 协议处理器的出站转发客户端（异步驱动由 tokio runtime 承担；仅出站连接后端，无监听）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+rust-embed = "8"
+serde_json = { version = "1", features = ["preserve_order"] }
+# 默认数据目录计算（storage 模块的 default_data_dir 使用）
+directories = "5"
+
+# 壳自身日志（desktop.log）：log 门面 + log4rs 配置文件驱动
+# （<数据目录>/config/logging.toml，见 src/logging.rs）。feature 清单说明见
+# backend/Cargo.toml 同款依赖条目
+log = "0.4"
+log4rs = { version = "1", default-features = false, features = [
+    "config_parsing",
+    "toml_format",
+    "console_appender",
+    "rolling_file_appender",
+    "compound_policy",
+    "size_trigger",
+    "fixed_window_roller",
+] }
+
+# Windows 运行时专属：非 Windows 平台仅跑纯逻辑单元测试，无需编译
+[target.'cfg(windows)'.dependencies]
+tauri = "2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# tauri-build 需在交叉编译时也参与构建脚本（build 脚本按宿主平台编译，
+# 不能按 target 门控依赖）；是否执行由 build.rs 内 CARGO_CFG_WINDOWS 运行时判定
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

@@ -1,0 +1,72 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+# e2e 假模型清单：仅测试用，不替代 assets/models.default.toml。
+#
+# 由容器镜像的 JIANCE_MODEL_MANIFEST 指向本文件，后端启动时改读它：模型集合与
+# 固定子目录 / 文件名与真实清单一致，但下载源基址指向 e2e 用例起的本地假 HTTP 服务器
+# （127.0.0.1:18082），校验哈希与大小取假模型文件 e2e/fixtures/models.fake.bin。
+# 仓库标识与仓库内路径均为假值，只用于拼下载地址。
+source_base = "http://127.0.0.1:18082"
+
+[[models]]
+name = "comic-text-detector"
+purpose = "detection"
+dir = "comic-text-detector"
+repo = "e2e/fake-models"
+revision = "main"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "comic-text-detector/model.onnx"
+checksum_kind = "sha256"
+checksum = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902"
+size = 4096
+
+[[models]]
+name = "pp-ocrv6-manga-det"
+purpose = "detection"
+dir = "pp-ocrv6-manga-det"
+repo = "e2e/fake-models"
+revision = "main"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "pp-ocrv6-manga-det/model.onnx"
+checksum_kind = "sha256"
+checksum = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902"
+size = 4096
+
+[[models]]
+name = "pp-ocrv6-manga-rec"
+purpose = "recognition"
+dir = "pp-ocrv6-manga-rec"
+repo = "e2e/fake-models"
+revision = "main"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "pp-ocrv6-manga-rec/model.onnx"
+checksum_kind = "sha256"
+checksum = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902"
+size = 4096
+
+[[models.files]]
+file_name = "dict.txt"
+repo_path = "pp-ocrv6-manga-rec/dict.txt"
+checksum_kind = "sha256"
+checksum = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902"
+size = 4096
+
+[[models]]
+name = "nanosakura"
+purpose = "translation"
+dir = "nanosakura"
+repo = "e2e/fake-models"
+revision = "main"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "nanosakura/model.onnx"
+checksum_kind = "sha256"
+checksum = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902"
+size = 4096

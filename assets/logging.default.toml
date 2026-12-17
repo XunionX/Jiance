@@ -1,0 +1,77 @@
+# 简册默认日志配置（log4rs）。后端与桌面壳两进程共享本文件：任一进程首次
+# 启动且 <数据目录>/config/logging.toml 不存在时，以本文件为模板生成该文件并加载。
+#
+# 唯一占位符 __JIANCE_LOGS_DIR__ = 日志目录 <数据目录>/logs 的绝对路径，生成时
+# 替换。日志路径必须写绝对路径——log4rs 的相对路径相对进程工作目录解析而非数据
+# 目录；手工修改配置时请保持绝对路径形态。
+#
+# 其余值全部为字面量，直接修改下方内容即可调整行为。修改已生成的
+# <数据目录>/config/logging.toml 并保存后，最长一个 refresh_rate 间隔内热重载
+# 生效，无需重启。数据目录变更后：删除该文件重启即按新数据目录重新生成。
+
+refresh_rate = "30 s"
+
+[appenders.stdout_console]
+kind = "console"
+
+[appenders.stdout_console.encoder]
+kind = "pattern"
+pattern = "[{d(%Y-%m-%dT%H:%M:%S%.3fZ)(utc)}] [{l}] [{t}] {m}{n}"
+
+[appenders.backend_file]
+kind = "rolling_file"
+path = '__JIANCE_LOGS_DIR__/backend.log'
+append = true
+
+[appenders.backend_file.encoder]
+kind = "pattern"
+pattern = "[{d(%Y-%m-%dT%H:%M:%S%.3fZ)(utc)}] [{l}] [{t}] {m}{n}"
+
+[appenders.backend_file.policy]
+kind = "compound"
+
+[appenders.backend_file.policy.trigger]
+kind = "size"
+limit = "5 mb"
+
+[appenders.backend_file.policy.roller]
+kind = "fixed_window"
+pattern = '__JIANCE_LOGS_DIR__/backend.log.{}'
+base = 1
+count = 5
+
+[appenders.desktop_file]
+kind = "rolling_file"
+path = '__JIANCE_LOGS_DIR__/desktop.log'
+append = true
+
+[appenders.desktop_file.encoder]
+kind = "pattern"
+pattern = "[{d(%Y-%m-%dT%H:%M:%S%.3fZ)(utc)}] [{l}] [{t}] {m}{n}"
+
+[appenders.desktop_file.policy]
+kind = "compound"
+
+[appenders.desktop_file.policy.trigger]
+kind = "size"
+limit = "5 mb"
+
+[appenders.desktop_file.policy.roller]
+kind = "fixed_window"
+pattern = '__JIANCE_LOGS_DIR__/desktop.log.{}'
+base = 1
+count = 5
+
+[root]
+level = "warn"
+appenders = ["stdout_console"]
+
+[loggers.jiance_backend]
+level = "info"
+appenders = ["backend_file", "stdout_console"]
+additive = false
+
+[loggers.jiance_desktop]
+level = "info"
+appenders = ["desktop_file"]
+additive = false

@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "vite": ["node_modules/vite/dist/node/index.d.ts"],
+      "@vitejs/plugin-react": ["node_modules/@vitejs/plugin-react/dist/index.d.ts"]
+    }
+  },
+  "include": ["vite.config.ts", "../launcher/vite/config.ts"]
+}

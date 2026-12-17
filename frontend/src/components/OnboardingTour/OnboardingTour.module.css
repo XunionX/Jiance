@@ -1,0 +1,98 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/* 全屏遮罩：覆盖所有应用弹层（设置 Overlay、扫描遮罩等），除高亮框与气泡外不拦截点击 */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10020;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+/* 目标元素高亮框：与遮罩配合挖空目标区域，不拦截点击 */
+.highlight {
+  position: fixed;
+  z-index: 10021;
+  border: 2px solid var(--color-accent);
+  border-radius: 6px;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55),
+              0 0 12px rgba(74, 158, 255, 0.35);
+  pointer-events: none;
+  transition: all 0.25s ease;
+}
+
+/* 步骤气泡：可交互区域（按钮/链接），自身之外不拦截点击 */
+.bubble {
+  position: fixed;
+  z-index: 10022;
+  pointer-events: auto;
+  width: 300px;
+  padding: 16px 18px 14px;
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+  font-family: var(--font-default);
+}
+
+/* 目标元素未找到时的回退：气泡居中显示 */
+.bubbleCenter {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.description {
+  font-size: var(--font-size-md);
+  color: var(--color-text-primary);
+  line-height: 1.6;
+  margin: 0 0 14px;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.primaryBtn {
+  composes: btnAccent from global;
+  padding: 6px 16px;
+  font-size: var(--font-size-base);
+}
+
+.skipBtn {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.skipBtn:hover {
+  color: var(--color-text-primary);
+}
+
+/* 步骤进度点：当前步骤高亮 */
+.progress {
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-border);
+  transition: background 0.2s;
+}
+
+.dotActive {
+  background: var(--color-accent);
+}

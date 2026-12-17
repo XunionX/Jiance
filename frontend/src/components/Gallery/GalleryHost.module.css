@@ -1,0 +1,28 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.host {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+}
+
+.content {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative; /* 加载指示层（loadingOverlay）的定位基准 */
+}
+
+/* 首次加载指示层：覆盖内容区（此时网格为空），居中显示 */
+.loadingOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+

@@ -1,0 +1,149 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/* 测量目标容器：高度恒定为内容区高度（100%），不随网格内容（卷数）变化——
+   容量推导只应对画廊内容区尺寸 / DPR 变化作出反应 */
+.container {
+  height: 100%;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-cols), 1fr);
+  gap: var(--cover-gap);
+  padding: var(--cover-grid-padding);
+  /* 不满一页时卡片从左上角排布（顶部对齐，行内从左排列），不垂直居中 */
+  align-content: start;
+  height: 100%;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px;
+  cursor: pointer;
+  border-radius: var(--cover-border-radius);
+  border: 2px solid transparent;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+  user-select: none;
+}
+
+.card:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.card:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.selected {
+  border-color: var(--color-accent);
+  background-color: var(--cover-selected-bg);
+}
+
+/* 已读完角标：阅读记录 finished === true 时封面右下角显示圆形绿底白色对勾。
+   与 .selected 并存规则：选中态边框（--color-accent）不受影响，两态同时满足时
+   角标与选中边框共存、互不干扰。 */
+.finishedMark {
+  position: absolute;
+  bottom: 10px;
+  right: 8px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #2ecc71;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.finishedMark::after {
+  content: '';
+  width: 7px;
+  height: 11px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.cover {
+  position: relative;
+  width: var(--cover-width);
+  height: var(--cover-height);
+  overflow: hidden;
+  border: var(--cover-border);
+  border-radius: var(--border-radius-sm);
+  background-color: #333;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.progressBar {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 4px;
+  background: rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+.progressFill {
+  height: 100%;
+  background: var(--color-accent);
+  transition: width 0.15s ease;
+}
+
+.coverImage {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* 失败卷右上角角标 */
+.failedBadge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgba(140, 30, 30, 0.92);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.caption {
+  width: var(--cover-width);
+  margin-top: var(--cover-caption-gap);
+  font-size: var(--cover-caption-font-size);
+  color: var(--color-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+/* 失败卷打开拦截提示：悬停面板层 */
+.unavailableTip {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  padding: 12px 24px;
+  border-radius: 10px;
+  font-size: 15px;
+  z-index: var(--z-panel);
+  pointer-events: none;
+}

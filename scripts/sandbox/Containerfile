@@ -1,0 +1,16 @@
+FROM docker.io/node:22-trixie-slim
+# 查询脚本沙箱镜像：固定提供 bash / node / python3 / ripgrep / jq。
+# 工具不足时按需扩展本文件（如 apt 安装新工具），再执行 make agent-sandbox-image 重建。
+# slim 基础镜像不含 ca-certificates：先经默认 http 源安装信任库，再切换镜像源安装工具。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+      [ -e "$f" ] || continue; \
+      sed -i -E 's#(https?://)deb\.debian\.org/debian#\1mirrors.cloud.tencent.com/debian#g; s#(https?://)security\.debian\.org/debian-security#\1mirrors.cloud.tencent.com/debian-security#g' "$f"; \
+    done; \
+    apt-get update \
+    && apt-get install -y --no-install-recommends python3 ripgrep jq \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace

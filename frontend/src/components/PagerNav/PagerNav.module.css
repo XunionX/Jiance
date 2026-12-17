@@ -1,0 +1,170 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.pagerNav {
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+
+/* 翻页箭头按钮：图标统一走内联 SVG、几何居中，不再依赖字形基线的逐图标补偿 */
+.arrow {
+  width: 24px;
+  height: 26px;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-primary);
+  background: none;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 箭头图标：16px 内联 SVG（16×16 viewBox、stroke 1.5、圆端圆角）；
+   flex-shrink: 0 使图标在按钮内容盒偏窄时仍保持 16×16，不被收缩 */
+.arrowIcon {
+  display: block;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+}
+
+.arrow:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.arrow:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.pageLabel {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  padding: 0 4px;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-primary);
+  background: none;
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 48px;
+}
+
+.pageLabel:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.pageInput {
+  min-width: 60px;
+  width: auto;
+  height: 26px;
+  font-size: 12px;
+  text-align: center;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-accent);
+  outline: none;
+  padding: 0 6px;
+}
+
+.pageInput::-webkit-inner-spin-button,
+.pageInput::-webkit-outer-spin-button {
+  display: none;
+  margin: 0;
+}
+
+/* ── 跳页弹窗 ── */
+
+.jumpBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--color-bg-overlay);
+}
+
+.jumpPanel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 20px;
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+}
+
+.jumpLabel {
+  font-size: 13px;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+.jumpInput {
+  width: 80px;
+  height: 32px;
+  font-size: 14px;
+  text-align: center;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-primary);
+  border: 1px solid var(--color-border);
+  outline: none;
+  padding: 0 8px;
+}
+
+.jumpInput:focus {
+  border-color: var(--color-accent);
+}
+
+.jumpInput::-webkit-inner-spin-button,
+.jumpInput::-webkit-outer-spin-button {
+  display: none;
+  margin: 0;
+}
+
+.jumpButtons {
+  display: flex;
+  gap: 6px;
+}
+
+.jumpConfirm {
+  padding: 4px 14px;
+  font-size: 12px;
+  border-radius: var(--border-radius-sm);
+  background-color: var(--color-accent);
+  color: #fff;
+  border: none;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.jumpConfirm:hover {
+  background-color: var(--color-accent-hover);
+}
+
+.jumpCancel {
+  padding: 4px 14px;
+  font-size: 12px;
+  border-radius: var(--border-radius-sm);
+  color: var(--color-text-secondary);
+  background: transparent;
+  border: 1px solid var(--color-border);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.jumpCancel:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-text-secondary);
+}

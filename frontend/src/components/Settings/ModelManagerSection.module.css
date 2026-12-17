@@ -1,0 +1,103 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * 模型管理区块行式渲染（与书库目录 / 设置字段行同一行式规格）。
+ * 几何规格：
+ * - 行：名称列 + 用途 / 状态列（占满剩余）+ 操作列；min-height 32px；
+ * - 对齐分两层：盒子层（操作按钮盒）右缘贴盒缘线 L；墨迹层（下载 / 删除图标）右缘 = L − var(--row-right-inset)。
+ */
+
+.rows {
+  /* 墨迹层统一内缩深度；variables.css 不可动，故在模块根声明 */
+  --row-right-inset: 8px;
+
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+  border-radius: var(--border-radius-sm);
+  padding: 0 8px;
+  margin: 0 -8px;
+}
+
+.row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.modelName {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.modelMeta {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 操作按钮：20×20 透明小方盒，盒右缘贴盒缘线 L；内部图标 flex-end + 右内缩 → 墨迹右缘 = L−8px */
+.actionBtn {
+  composes: btnGhost from global;
+  width: 20px;
+  height: 20px;
+  padding: 0 var(--row-right-inset) 0 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  transition: color 0.15s;
+}
+
+.actionBtn svg {
+  display: block;
+  width: 10px;
+  height: 10px;
+}
+
+/* 双类写法抬高特异性（0,2,0），确保 hover 颜色稳定生效 */
+.actionBtn.actionBtn:hover {
+  color: var(--color-accent);
+}
+
+.actionBtn.dangerBtn:hover {
+  color: #e2574c;
+}
+
+.actionBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.emptyHint {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  padding: 4px 0;
+}
+
+.errorHint {
+  color: #e2574c;
+  font-size: 13px;
+  padding: 4px 0;
+}

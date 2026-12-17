@@ -1,0 +1,160 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.root {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.canvas,
+.img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 外部图层的像素宿主：每个外部图层各包一个，按原图自然尺寸建盒（宽高由内联样式给出）、
+   原点左上，按显示尺寸 / 自然尺寸整体缩放（内联 transform）——图层提供方按原图像素坐标
+   绘制即可，不需自行换算。图层是命中层：铺满整图、按叠放顺序堆叠，点击命中最上层图层并由
+   该层消费，不向下传递 */
+.pixelLayerHost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+}
+
+/* 播放层：整图命中容器常驻——已就绪动图（未冻结）即存在，不受「允许手动播放」开关影响；
+   点击按开关绑定：允许时切换播放 / 暂停，不允许时由本层消费且无动作；层内承载播放按钮与
+   进度条。叠放次序由图层表的排序结果决定（DOM 顺序），本层不单独设叠放层级 */
+.playLayer {
+  position: absolute;
+  inset: 0;
+}
+
+/* 播放按钮：暂停且允许手动播放时画面正中叠加（白色描边圆环 + 白色实心三角，
+   轻微深色轮廓投影辅助浅色画面可见性——非实心底、不遮挡画面），提示「可播放、
+   未播放」——播放中不渲染，层本身照常存在并接收点击。圆环由 border + border-radius
+   绘出（3px 白色线框）；drop-shadow 沿元素整体 alpha 形状投影，圆环与三角一并获得轻量
+   深色轮廓 */
+.playButton {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 3px solid #ffffff;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.45));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 播放三角：48×48 实心图标；颜色由图标自带默认色（PlayFilledIcon 默认白） */
+.playButton svg {
+  width: 48px;
+  height: 48px;
+}
+
+/* 进度条：距图片显示区域底缘 2px、水平居中；宽 = min(60% 显示宽度, 280px)、高 4px、
+   胶囊圆角（2px = 高度一半，半圆端）；半透明黑底轨道（rgba(0, 0, 0, 0.55)），accent 色
+   填充按进度展开。呈现坐标与工具栏控件同类：不随图片缩放、不随缩放方式变化 */
+.playProgress {
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(60%, 280px);
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+/* 进度填充：accent 色已走部分——高度铺满轨道、宽度由帧推进经挂接落点直写（0..1 → 百分比，
+   暂停停在当前值、回绕归 0），被轨道 overflow: hidden 裁进胶囊圆角 */
+.playProgressFill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 100%;
+  width: 0;
+  background-color: var(--color-accent);
+}
+
+/* 调试层：整图命中容器——呈现时铺满整图，点击由本层消费、自身无动作；
+   调试开关开启时渲染（静态图与动图同一判定，是否呈现另受统一呈现门约束） */
+.debugLayer {
+  position: absolute;
+  inset: 0;
+}
+
+/* 调试信息：调试层左上角的信息框 */
+.debugOverlay {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 4px 8px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #7dff7d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  border-radius: 4px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 工具栏层：整图命中容器，位于全部图层之上——层内只有工具栏控件（点击执行控件动作），
+   其余位置的点击由本层消费且无动作，下层（图片内容与其余图层）都收不到点击。
+   呈现门已在视图层统一加：图片已加载且未冻结才呈现本层 */
+.toolbarLayer {
+  position: absolute;
+  inset: 0;
+}
+
+/* 工具栏控件：图片显示区域右上角、按固定显示尺寸呈现（不随图片缩放、不随缩放方式变化），
+   图片已加载且未冻结时开启即常显 */
+.toolbarControls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 工具栏按钮：工具栏层只在图片已加载且未冻结时呈现，按钮始终可用 */
+.toolbarButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.toolbarButton svg {
+  width: 18px;
+  height: 18px;
+}

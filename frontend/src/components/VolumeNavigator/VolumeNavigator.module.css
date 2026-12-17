@@ -1,0 +1,140 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.navigator {
+  position: absolute;
+  z-index: var(--z-panel);
+  background: rgba(0, 0, 0, 0.75);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 垂直布局（左右侧） */
+.left,
+.right {
+  top: 0;
+  height: 100%;
+  flex-direction: column;
+  padding: 16px 8px;
+  width: calc(120px + 16px); /* CARD_W + padding */
+}
+
+.left {
+  left: 0;
+}
+
+.right {
+  right: 0;
+}
+
+/* 水平布局（顶部/底部） */
+.top,
+.bottom {
+  left: 0;
+  width: 100%;
+  flex-direction: row;
+  padding: 8px 16px;
+  height: calc(160px + 16px); /* CARD_H + padding */
+}
+
+.top {
+  top: 0;
+}
+
+.bottom {
+  bottom: 0;
+}
+
+/* 卡片条 */
+.strip {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.15s ease;
+}
+
+.left .strip,
+.right .strip {
+  flex-direction: column;
+}
+
+.top .strip,
+.bottom .strip {
+  flex-direction: row;
+}
+
+/* 卡片 */
+.card {
+  position: relative;
+  width: 120px;
+  height: 160px;
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.15s, box-shadow 0.15s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.card:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.selected {
+  box-shadow: 0 0 0 2px #4a9eff;
+}
+
+.blank {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 失败卷右上角角标 */
+.failedBadge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgba(140, 30, 30, 0.92);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.loading {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 14px;
+  text-align: center;
+}
+
+/* 失败卷导航拦截提示：组件内局部堆叠（仅需高于同容器卡片与失败角标），不入全局 z 阶梯 */
+.unavailableTip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(0, 0, 0, 0.85);
+  color: #fff;
+  padding: 10px 20px;
+  border-radius: 10px;
+  font-size: 14px;
+  z-index: 10;
+  pointer-events: none;
+  white-space: nowrap;
+}

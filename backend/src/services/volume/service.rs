@@ -1,0 +1,1213 @@
+// Copyright 2026 Arayuz
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::load_from_memory;
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+
+use crate::config::AppConfig;
+use crate::error::{not_found_or, AppError};
+use crate::models::compression_cache::CacheDecision;
+use crate::models::settings::SettingsModuleRegistration;
+use crate::models::task::TaskErrorKind;
+use crate::models::volume::{
+    Access, IOCacheStats, LabelItem, PageCacheStats, PageData, Volume, VolumeFailureType,
+    VolumeInfo, VolumeListQuery, VolumeNeighborsQuery, VolumeNeighborsResponse,
+    VolumePageIndexResponse, VolumeProbe, VolumeRecordList, VolumeReindexResponse,
+};
+use crate::models::volume_kind::VolumeKind;
+use crate::services::compression_cache::CompressionCacheService;
+
+use super::cache::{PageCache, PageCacheEntry};
+use super::io;
+use super::io::read::VolumeIOReadHandle;
+use super::settings::{module_def, VolumeSettings, VolumeSettingsUpdateHandler};
+
+#[derive(Clone)]
+pub struct VolumeService {
+    pool: SqlitePool,
+    compression_cache: CompressionCacheService,
+    readers: Arc<Mutex<HashMap<i64, CachedReader>>>,
+    open_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    sweeper_started: Arc<AtomicBool>,
+    page_cache: Arc<Mutex<PageCache>>,
+    settings: Arc<Mutex<VolumeSettings>>,
+    generating: Arc<AtomicBool>,
+}
+
+/// 读取实现缓存条目：已打开的读取实现与最后一次请求时刻。
+pub(super) struct CachedReader {
+    reader: Arc<dyn VolumeIOReadHandle>,
+    last_requested: Instant,
+}
+
+/// `open_reader` 期间持有的打开锁条目清理守卫：Drop 时移除本卷在 `open_locks` 中的条目。
+///
+/// 打开锁只用于串行化同一卷的并发首次打开——读取实现入缓存后，后续 `open_reader` 第一步即
+/// 命中缓存、不再触碰 `open_locks`。因此打开结束（成功写入缓存或错误返回）
+/// 即须移除条目，否则条目随「曾被未命中打开过的卷 id」单调增长。等待者持有的是条目的 `Arc`
+/// 克隆，移除映射条目不影响其等待与后续取用，仅使此后新来的 `open_reader` 另建条目。
+struct OpenLockGuard {
+    open_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    id: i64,
+}
+
+impl Drop for OpenLockGuard {
+    fn drop(&mut self) {
+        self.open_locks.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// 从查询参数构建 WHERE 子句和排序表达式。
+///
+/// 过滤为四条件交集、缺一即不限：库根限定所属库根；搜索词匹配显示标题；
+/// 标签任一命中且禁用标签不参与；失败状态按 `failed` 三态过滤
+/// （`Some(true)` 仅失败卷即 `failure_mask != 0`、`Some(false)` 仅非失败卷即 `failure_mask = 0`、
+/// `None` 不限）。`sort` 支持 `"title"`（display_title ASC）、`"path"`（source_path ASC），
+/// 默认 `"mtime"`（mtime_ns DESC）。`q` 仅做单引号转义，`root`/`label` 直接拼接——
+/// **注意 SQL 注入风险**，调用方须确保参数来源可信。
+fn build_volume_filter(params: &VolumeListQuery) -> (String, &'static str) {
+    let sort = params.sort.as_deref().unwrap_or("mtime");
+    let order_expr = match sort {
+        "title" => "display_title ASC, id ASC",
+        "path"  => "source_path ASC, id ASC",
+        _       => "mtime_ns DESC, id ASC",
+    };
+
+    let mut where_clauses = Vec::new();
+    if let Some(root_id) = params.root {
+        where_clauses.push(format!("library_root_id = {}", root_id));
+    }
+    if let Some(ref q) = params.q {
+        let escaped = q.replace('\'', "''");
+        where_clauses.push(format!("display_title LIKE '%{}%'", escaped));
+    }
+    if let Some(ref ids) = params.label {
+        if !ids.is_empty() {
+            let id_list = ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            where_clauses.push(format!(
+                "id IN (SELECT vlm.volume_id FROM volume_label_mapping vlm JOIN label l ON vlm.label_id = l.id WHERE l.disabled = 0 AND l.id IN ({}))",
+                id_list
+            ));
+        }
+    }
+    match params.failed {
+        Some(true) => where_clauses.push("failure_mask != 0".to_string()),
+        Some(false) => where_clauses.push("failure_mask = 0".to_string()),
+        None => {}
+    }
+
+    let where_sql = if where_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_clauses.join(" AND "))
+    };
+
+    (where_sql, order_expr)
+}
+
+/// 按路径探测卷：构造元数据实现后取页数与清单算指纹。
+///
+/// 清单口径与字节流格式见模块注释。用后即弃：不进读取实现缓存、不落失败标记。打开失败或
+/// 清单不可得（文件不存在、压缩包打不开、目录不可读）返回失败原因文本，调用方按「待重试」
+/// 处理——指纹保持空值、索引状态不写入；阻塞 IO，调用方须在阻塞线程
+/// （如 `tokio::task::spawn_blocking`）中执行。
+pub(crate) fn probe_volume(kind: VolumeKind, path: &Path) -> Result<VolumeProbe, String> {
+    let meta = io::meta::open(kind, path)?;
+    let listing = meta.listing()?;
+    let mut normalized: Vec<(String, u64)> = listing
+        .iter()
+        .map(|(name, size)| (name.replace('\\', "/"), *size))
+        .collect();
+    normalized.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let mut hasher = Sha256::new();
+    for (name, size) in &normalized {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(size.to_le_bytes());
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect();
+    Ok(VolumeProbe {
+        fingerprint: format!("{}:{}", kind.as_str(), hex),
+        page_count: meta.page_count(),
+    })
+}
+
+impl VolumeService {
+    pub(super) fn new(
+        pool: SqlitePool,
+        compression_cache: CompressionCacheService,
+        settings: VolumeSettings,
+        page_cache: PageCache,
+    ) -> Self {
+        Self {
+            pool,
+            compression_cache,
+            readers: Arc::new(Mutex::new(HashMap::new())),
+            open_locks: Arc::new(Mutex::new(HashMap::new())),
+            sweeper_started: Arc::new(AtomicBool::new(false)),
+            page_cache: Arc::new(Mutex::new(page_cache)),
+            settings: Arc::new(Mutex::new(settings)),
+            generating: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 校验当前卷设置并启动读取实现清扫循环；重复调用不会重复启动。
+    pub fn initialize(&self) -> Result<(), String> {
+        self.settings.lock().unwrap().validate()?;
+        if self.sweeper_started.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            // 每轮循环读取当前清扫间隔与句柄 TTL，运行中的循环随配置更新改变节奏与过期口径
+            loop {
+                let (interval, ttl): (Duration, Duration) = {
+                    let settings = this.settings.lock().unwrap();
+                    settings.validate().expect("卷 IO 设置校验失败");
+                    (settings.io_sweep_interval, settings.io_handle_ttl)
+                };
+                tokio::time::sleep(interval).await;
+
+                let removed = {
+                    let now = Instant::now();
+                    let mut readers = this.readers.lock().unwrap();
+                    let expired: Vec<i64> = readers
+                        .iter()
+                        .filter(|(_, cached)| now.duration_since(cached.last_requested) >= ttl)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in &expired {
+                        readers.remove(id);
+                    }
+                    expired
+                };
+                if !removed.is_empty() {
+                    log::debug!(
+                        "[io] swept {} expired handles: {:?}",
+                        removed.len(),
+                        removed
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    // --------------------------- 设置注册 ---------------------------
+
+    /// 声明卷设置模块，并创建只共享设置与页缓存的全量原始设置更新器。
+    pub fn settings_registration(&self) -> SettingsModuleRegistration {
+        SettingsModuleRegistration {
+            definition: module_def(),
+            update: Arc::new(VolumeSettingsUpdateHandler::new(
+                Arc::clone(&self.settings),
+                Arc::clone(&self.page_cache),
+            )),
+        }
+    }
+
+    // --------------------------- 元数据 ---------------------------
+
+    pub async fn get_volume(&self, id: i64) -> Result<Volume, AppError> {
+        let row = sqlx::query_as::<_, Volume>("SELECT * FROM volume WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        not_found_or(row, "Volume", id)
+    }
+
+    /// 将 Volume 实例的 indexed/page_count/failure_mask 按 id 写回 DB。
+    pub async fn update_volume(&self, vol: &Volume) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE volume SET page_count = ?, indexed = ?, failure_mask = ? WHERE id = ?",
+        )
+        .bind(vol.page_count)
+        .bind(vol.indexed)
+        .bind(vol.failure_mask)
+        .bind(vol.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 失败落位：写回失败标记、失效该卷句柄缓存并清空该卷页缓存——失败卷不保留句柄与页缓存。
+    ///
+    /// 取卷 / 写库失败不中断、不触发缓存清理。
+    async fn persist_failure(&self, id: i64, kind: VolumeFailureType) {
+        if let Ok(mut v) = self.get_volume(id).await {
+            v.set_failed(kind);
+            if self.update_volume(&v).await.is_ok() {
+                self.purge_page_cache(&[id]);
+                self.invalidate_io_handles(&[id]);
+            }
+        }
+    }
+
+    // --------------------------- 打开层（统一契约） ---------------------------
+
+    /// 打开即就绪：查卷行，未就绪时按卷行类型与路径探测并补齐「打开后才能确定的状态」。
+    ///
+    /// 卷行不存在原样透传；失败位非 0 直接返回统一错误。已索引、页数已知且指纹非空时直接
+    /// 返回。否则按卷行类型与路径探测（阻塞线程），成功写页数 / 索引 / 指纹；探测失败
+    /// （含阻塞任务异常）落 `Open` 位、失效该卷句柄缓存并清该卷页缓存后返回统一错误，
+    /// 不展示失败原因。写库失败记日志、不中断。
+    pub(crate) async fn ensure_open_state(&self, id: i64) -> Result<Volume, AppError> {
+        let mut vol = self.get_volume(id).await?;
+        if vol.is_failed() {
+            return Err(AppError::volume_unavailable(id));
+        }
+        if vol.indexed != 0
+            && vol.page_count > 0
+            && vol
+                .content_fingerprint
+                .as_deref()
+                .is_some_and(|fp| !fp.is_empty())
+        {
+            return Ok(vol);
+        }
+
+        let stored = vol
+            .content_fingerprint
+            .clone()
+            .filter(|fp| !fp.is_empty());
+        let kind = vol.source_kind;
+        let path = PathBuf::from(&vol.source_path);
+        let probe = tokio::task::spawn_blocking(move || probe_volume(kind, &path)).await;
+        let probe = match probe {
+            Ok(Ok(probe)) => probe,
+            Ok(Err(_)) | Err(_) => {
+                self.persist_failure(id, VolumeFailureType::Open).await;
+                return Err(AppError::volume_unavailable(id));
+            }
+        };
+
+        vol.page_count = probe.page_count;
+        vol.indexed = 1;
+        vol.failure_mask = 0;
+        vol.content_fingerprint = Some(stored.unwrap_or(probe.fingerprint));
+        if let Err(e) = sqlx::query(
+            "UPDATE volume SET page_count = ?, indexed = 1, failure_mask = 0, content_fingerprint = ? \
+             WHERE id = ?",
+        )
+        .bind(vol.page_count)
+        .bind(vol.content_fingerprint.as_deref())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        {
+            log::warn!(
+                "[io] open completeness persist failed: volume={}, err={}",
+                id,
+                e
+            );
+        }
+        Ok(vol)
+    }
+
+    /// 单卷同步重新索引：按卷类型与路径重新探测一次，页数大于零时再验证第一张图片可读；
+    /// 成功写回卷记录，失败按失败类型落对应失败位。
+    ///
+    /// 卷不存在返回 `NotFound`；数据库错误与阻塞任务异常返回 `Err`。探测失败与第一张图片读取
+    /// 失败属业务结果而非系统故障——返回携带本次失败原因文本的失败响应（原因不落库、不持久化），
+    /// 并走失败落位（保留原有失败位、其余字段不变、失效句柄缓存、清页缓存）：探测失败置打开位，
+    /// 第一张图片读取失败置缩略图位。探测成功且页数为零时没有第一张图片可读，跳过首图验证。
+    /// 成功写回页数、索引就绪、失败位归零、内容指纹覆盖为本次探测所得，返回携带更新后卷条目的
+    /// 成功响应，不附加缓存清理动作。探测入口用后即弃、不进句柄缓存。
+    pub async fn reindex_volume(&self, id: i64) -> Result<VolumeReindexResponse, AppError> {
+        let mut vol = self.get_volume(id).await?;
+        let kind = vol.source_kind;
+        let path = PathBuf::from(&vol.source_path);
+        let probe = tokio::task::spawn_blocking(move || probe_volume(kind, &path))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let probe = match probe {
+            Ok(probe) => probe,
+            Err(reason) => {
+                self.persist_failure(id, VolumeFailureType::Open).await;
+                return Ok(VolumeReindexResponse::Failure { error: reason });
+            }
+        };
+
+        if probe.page_count > 0 {
+            if let Err(reason) = self.verify_first_page_readable(&vol).await {
+                self.persist_failure(id, VolumeFailureType::Thumb).await;
+                return Ok(VolumeReindexResponse::Failure { error: reason });
+            }
+        }
+
+        sqlx::query(
+            "UPDATE volume SET page_count = ?, indexed = 1, failure_mask = 0, content_fingerprint = ? WHERE id = ?",
+        )
+        .bind(probe.page_count)
+        .bind(&probe.fingerprint)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        vol.page_count = probe.page_count;
+        vol.indexed = 1;
+        vol.failure_mask = 0;
+        vol.content_fingerprint = Some(probe.fingerprint);
+        Ok(VolumeReindexResponse::Success {
+            volume: VolumeInfo::from(&vol),
+        })
+    }
+
+    /// 验证卷的第一张图片可读：用后即弃构造读取实现并读取、解码第 0 页。
+    ///
+    /// 只读取，不生成缩略图、不编码、不落盘、不改动缩略图文件；不校验失败位、不进句柄缓存、
+    /// 不写库、不落失败位。成功返回 `Ok(())`；失败返回可读原因文本（读取实现打开失败或读页 /
+    /// 解码失败，保留底层错误文本），落位与响应由调用方决定。
+    async fn verify_first_page_readable(&self, volume: &Volume) -> Result<(), String> {
+        let reader = io::read::open(volume.source_kind, Path::new(&volume.source_path))
+            .map_err(|e| format!("打开读取实现失败：{}", e))?;
+        reader
+            .read_page(0)
+            .map_err(|e| format!("读取第一页失败：{}", e))?;
+        Ok(())
+    }
+
+    /// 按卷记录取读取实现：缓存命中直接复用，未命中串行打开后入缓存。
+    ///
+    /// 映射以卷 id 为键，缓存实现持有构造时的路径：卷的绑定路径被改写或内容被原地改写后须经
+    /// `invalidate_io_handles` 按卷 id 失效，下次打开按当前路径重新构造。
+    ///
+    /// 每次调用（命中或新构造）都把该卷的最后请求时刻置为当前——本入口即「句柄被请求」事件的
+    /// 发生点，TTL 过期判定以该时刻为准。未命中的首次打开经 `open_locks` 中该卷的打开锁串行化
+    /// （锁内双检，避免同一卷被并发打开时重复构造）；打开锁条目由 [`OpenLockGuard`] 在打开结束
+    /// （成功入缓存或错误返回）后移除。
+    async fn open_reader(
+        &self,
+        volume: &Volume,
+    ) -> Result<Arc<dyn VolumeIOReadHandle>, AppError> {
+        {
+            let mut readers = self.readers.lock().unwrap();
+            if let Some(cached) = readers.get_mut(&volume.id) {
+                cached.last_requested = Instant::now();
+                return Ok(Arc::clone(&cached.reader));
+            }
+        }
+
+        let lock = {
+            let mut locks = self.open_locks.lock().unwrap();
+            locks
+                .entry(volume.id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+
+        // 打开结束即移除本卷的打开锁条目（Drop 时清理）：成功与失败（含下方错误返回）
+        // 两条路径都会清理。本守卫在 `_guard` 之后声明，故 Drop 先于互斥释放触发，且必定在
+        // 缓存写入 / 返回错误之后——避免「缓存尚无实现、锁已移除」的并发重复构造窗口。
+        // 已持有条目 `Arc` 克隆的等待者不受移除影响。
+        let _open_lock_guard = OpenLockGuard {
+            open_locks: Arc::clone(&self.open_locks),
+            id: volume.id,
+        };
+
+        {
+            let mut readers = self.readers.lock().unwrap();
+            if let Some(cached) = readers.get_mut(&volume.id) {
+                cached.last_requested = Instant::now();
+                return Ok(Arc::clone(&cached.reader));
+            }
+        }
+
+        let reader = match io::read::open(volume.source_kind, Path::new(&volume.source_path)) {
+            Ok(reader) => reader,
+            Err(err) => {
+                log::warn!("[io] open failure: volume={}, err={}", volume.id, err);
+                self.persist_failure(volume.id, VolumeFailureType::Open).await;
+                return Err(AppError::volume_unavailable(volume.id));
+            }
+        };
+
+        log::debug!(
+            "[io] open volume={}: type={:?} reader allocated",
+            volume.id,
+            volume.source_kind
+        );
+
+        self.readers.lock().unwrap().insert(
+            volume.id,
+            CachedReader {
+                reader: Arc::clone(&reader),
+                last_requested: Instant::now(),
+            },
+        );
+        Ok(reader)
+    }
+
+    /// 读 / 解码失败的统一落位：置 `Thumb` 位、清该卷页缓存，返回统一错误。
+    ///
+    /// 落位为卷级（整卷标记不可用、清整卷页缓存）；`page` 只进入日志与错误信息，
+    /// 标明是哪一页触发的失败，不改变落位粒度。
+    async fn record_read_failure(&self, id: i64, page: usize) -> AppError {
+        log::warn!(
+            "[io] read failure: volume={}, page={}, marked unavailable",
+            id,
+            page
+        );
+        self.persist_failure(id, VolumeFailureType::Thumb).await;
+        AppError::volume_unavailable_at(id, page)
+    }
+
+    /// 查询卷列表：按过滤与排序返回卷记录与命中总数。
+    ///
+    /// `per_page` 未设置（`None`）时不分页、返回全部命中卷记录（忽略 `page`），不设上限；
+    /// `per_page` 为 `Some(n)` 时按 `page`（缺省 0）分页返回 `LIMIT n OFFSET page*n`。
+    /// 本方法按传入参数执行，不设缺省条数与上限。
+    pub async fn list_volumes(
+        &self,
+        params: VolumeListQuery,
+    ) -> Result<VolumeRecordList, AppError> {
+        let (where_sql, order_expr) = build_volume_filter(&params);
+
+        let count_sql = format!("SELECT COUNT(*) FROM volume {}", where_sql);
+        let total: (i64,) = sqlx::query_as(&count_sql).fetch_one(&self.pool).await?;
+
+        let sql = match params.per_page {
+            Some(per_page) => {
+                let offset = params.page.unwrap_or(0) * per_page;
+                format!(
+                    "SELECT * FROM volume {} ORDER BY {} LIMIT {} OFFSET {}",
+                    where_sql, order_expr, per_page, offset
+                )
+            }
+            None => format!("SELECT * FROM volume {} ORDER BY {}", where_sql, order_expr),
+        };
+
+        let records: Vec<Volume> = sqlx::query_as::<_, Volume>(&sql)
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(VolumeRecordList {
+            records,
+            total: total.0,
+        })
+    }
+
+    pub async fn get_neighbor(
+        &self,
+        id: i64,
+        direction: &str,
+        params: VolumeListQuery,
+    ) -> Result<Option<i64>, AppError> {
+        let (where_sql, order_expr) = build_volume_filter(&params);
+
+        // 单邻居查询为纯 DB 操作，不打开文件：按全集排序取当前卷前后最近未标记失败的卷。
+        // 当前卷即使自身已标记失败，其行号仍可定位；被过滤排除或无可用邻居时结果为 None。
+        // 未标记卷直接作为邻居返回——真实损坏（如 zip 可打开但内容损坏）在请求卷信息时才被发现并落位。
+        let (cmp, dir) = match direction {
+            "prev" => ("a.rn < cur.rn", "DESC"),
+            _ => ("a.rn > cur.rn", "ASC"),
+        };
+        let sql = format!(
+            "WITH all_ranked AS (SELECT id, failure_mask, ROW_NUMBER() OVER (ORDER BY {}) AS rn FROM volume {}) \
+             SELECT (SELECT a.id FROM all_ranked a WHERE {} AND a.failure_mask = 0 ORDER BY a.rn {} LIMIT 1) \
+             FROM all_ranked cur WHERE cur.id = ?",
+            order_expr, where_sql, cmp, dir,
+        );
+
+        let id: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten();
+
+        Ok(id)
+    }
+
+    pub async fn get_neighbors(
+        &self,
+        id: i64,
+        params: VolumeNeighborsQuery,
+    ) -> Result<VolumeNeighborsResponse, AppError> {
+        let (where_sql, order_expr) = build_volume_filter(&VolumeListQuery {
+            root: params.root,
+            q: params.q,
+            sort: params.sort,
+            page: None,
+            per_page: None,
+            label: params.label,
+            failed: None,
+        });
+
+        // 计算全集各行的 ROW_NUMBER（含当前卷定位）。
+        // 列清单须覆盖 Volume FromRow 所需的全部列（含 content_fingerprint）。
+        let ordered_cte = format!(
+            "SELECT id, source_path, library_root_id, path_under_library_root, source_kind, display_title, page_count, disk_usage, indexed, failure_mask, mtime_ns, volume_stat_sig, content_fingerprint, created_at, updated_at, ROW_NUMBER() OVER (ORDER BY {}) AS rn FROM volume {}",
+            order_expr, where_sql,
+        );
+
+        // 定位当前卷行号
+        let current_rn: Option<i64> =
+            sqlx::query_scalar(&format!("SELECT rn FROM ({}) WHERE id = ?", ordered_cte))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+
+        let (rn, total) = match current_rn {
+            Some(rn) => {
+                let total: i64 = sqlx::query_scalar(
+                    &format!("SELECT COUNT(*) FROM ({})", ordered_cte)
+                )
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap_or(0);
+                (rn, total)
+            }
+            None => {
+                return Ok(VolumeNeighborsResponse {
+                    items: vec![],
+                    has_prev: false,
+                    has_next: false,
+                });
+            }
+        };
+
+        let count = params.count.max(1);
+
+        // 按 direction 计算行号范围（精确取 count 行且包含当前卷；边界判断用 rn/total 直接计算）
+        let (rn_start, rn_end) = match params.direction.as_str() {
+            "prev" => {
+                let start = (rn - count + 1).max(1);
+                (start, rn)
+            }
+            "next" => {
+                let end = (rn + count - 1).min(total);
+                (rn, end)
+            }
+            _ => {
+                let left = (count - 1) / 2;
+                let right = count - 1 - left;
+                let start = (rn - left).max(1);
+                let end = (rn + right).min(total);
+                (start, end)
+            }
+        };
+
+        // 从 CTE 取数据：`query_as` 自动映射 Volume（rn 列被 FromRow 忽略），再统一转换 VolumeInfo
+        let volumes: Vec<Volume> = sqlx::query_as::<_, Volume>(
+            &format!(
+                "SELECT * FROM ({}) WHERE rn BETWEEN ? AND ? ORDER BY rn",
+                ordered_cte
+            )
+        )
+            .bind(rn_start)
+            .bind(rn_end)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("邻居查询失败: {}", e)))?;
+
+        let items: Vec<VolumeInfo> = volumes.iter().map(VolumeInfo::from).collect();
+
+        // 边界：当前卷非首卷即有 prev，非末卷即有 next
+        let has_prev = rn > 1;
+        let has_next = rn < total;
+
+        Ok(VolumeNeighborsResponse { items, has_prev, has_next })
+    }
+
+    pub async fn get_page_index(
+        &self,
+        id: i64,
+        params: VolumeListQuery,
+    ) -> Result<VolumePageIndexResponse, AppError> {
+        let exists: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM volume WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map(|c| c > 0)
+            .unwrap_or(false);
+
+        if !exists {
+            return Err(AppError::NotFound(format!("Volume {} not found", id)));
+        }
+
+        let per_page = params.per_page.unwrap_or(24).max(1);
+        let (where_sql, order_expr) = build_volume_filter(&params);
+
+        let ordered_cte = format!(
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY {}) AS rn FROM volume {}",
+            order_expr, where_sql,
+        );
+
+        let rn: Option<i64> =
+            sqlx::query_scalar(&format!("SELECT rn FROM ({}) WHERE id = ?", ordered_cte))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+
+        let page = match rn {
+            Some(rn) => ((rn - 1) as u32) / per_page,
+            None => 0,
+        };
+
+        Ok(VolumePageIndexResponse { page })
+    }
+
+    pub async fn get_labels(&self, volume_id: i64) -> Vec<LabelItem> {
+        sqlx::query_as::<_, (i64, String, String, bool)>(
+            "SELECT l.id, l.type, l.name, l.disabled FROM label l JOIN volume_label_mapping vlm ON l.id = vlm.label_id WHERE vlm.volume_id = ? AND l.disabled = 0 ORDER BY vlm.segment_order",
+        )
+        .bind(volume_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, label_type, name, disabled)| LabelItem { id, label_type, name, disabled })
+        .collect()
+    }
+
+    // --------------------------- 卷内容 ---------------------------
+
+    /// 单页读取统一路径：页缓存命中直接返回；未命中校验失败位后按缓存决策分流读取。
+    ///
+    /// 不适用缓存时读取原包；缓存就绪时读缓存目录；需要解压时发起解压任务并返回任务 id，
+    /// 调用方在任务成功后重试原请求。
+    /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；
+    /// 页越界由读取实现判定并返回 `BadRequest`、原样透传不落位；读 / 解码失败经读失败落位后
+    /// 返回统一错误；解压任务的文件读取失败落 `Open` 位并返回统一错误，其余任务失败为内部错误。
+    pub async fn get_page(&self, id: i64, page: usize) -> Result<Access<PageData>, AppError> {
+        // 失败位校验在未命中页缓存后进行；
+        // 标记后页缓存已清空，页缓存命中只可能是未标记卷的正常缓存页。
+        let key = (id, page);
+        {
+            let mut c = self.page_cache.lock().unwrap();
+            if let Some(entry) = c.get(&key) {
+                return Ok(Access::Ready(PageData {
+                    page_index: page,
+                    bytes: entry.bytes,
+                    mime: entry.mime,
+                    width: entry.width,
+                    height: entry.height,
+                }));
+            }
+        }
+
+        let volume = self.get_volume(id).await?;
+        if volume.is_failed() {
+            return Err(AppError::volume_unavailable(id));
+        }
+
+        // 缓存适用性统一由缓存决策判定；不适用缓存时回落到原包读取。
+        let mut cache_reader = None;
+        match self.compression_cache.decide(&volume) {
+            CacheDecision::UseCache(dir) => cache_reader = Some(io::read::open(VolumeKind::Folder, &dir)?),
+            CacheDecision::StartTask => match self.compression_cache.start_decompression(&volume).await {
+                Ok(task_id) => return Ok(Access::Accepted { task_id }),
+                Err(error) if error.kind == TaskErrorKind::FileRead => {
+                    self.persist_failure(id, VolumeFailureType::Open).await;
+                    return Err(AppError::volume_unavailable(id));
+                }
+                Err(error) => return Err(AppError::Internal(error.message)),
+            },
+            CacheDecision::ReadOriginal => {}
+        }
+
+        let reader = match cache_reader {
+            Some(reader) => reader,
+            None => self.open_reader(&volume).await?,
+        };
+        let data = match reader.read_page(page) {
+            Ok(d) => d,
+            Err(e @ AppError::BadRequest(_)) => return Err(e),
+            Err(_) => return Err(self.record_read_failure(id, page).await),
+        };
+        let bytes = data.bytes.clone();
+        {
+            let mut c = self.page_cache.lock().unwrap();
+            c.put(
+                key,
+                PageCacheEntry {
+                    bytes: data.bytes,
+                    mime: data.mime,
+                    width: data.width,
+                    height: data.height,
+                },
+            );
+        }
+        Ok(Access::Ready(PageData {
+            page_index: page,
+            bytes,
+            mime: data.mime,
+            width: data.width,
+            height: data.height,
+        }))
+    }
+
+    /// 批量读取统一路径：整段命中页缓存直接返回；未命中校验失败位后按缓存决策分流读取，
+    /// 成功后以返回页整段替换该范围的缓存条目。
+    ///
+    /// 不适用缓存时读取原包；缓存就绪时读缓存目录；需要解压时发起解压任务并返回任务 id，
+    /// 调用方在任务成功后重试原请求。
+    /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；其余读 / 解码
+    /// 失败经读失败落位后返回统一错误。返回数据按页号升序，可能少于请求页数（到达卷末）。
+    pub async fn get_pages(
+        &self,
+        id: i64,
+        start: usize,
+        end: usize,
+    ) -> Result<Access<Vec<PageData>>, AppError> {
+        // 整段命中才走缓存：任一页缺失即整段读取，不把缓存页与读取页拼成部分结果
+        let requested_len = end - start + 1;
+        let mut cached = Vec::with_capacity(requested_len);
+        {
+            let mut c = self.page_cache.lock().unwrap();
+            for page in start..=end {
+                match c.get(&(id, page)) {
+                    Some(entry) => cached.push(PageData {
+                        page_index: page,
+                        bytes: entry.bytes,
+                        mime: entry.mime,
+                        width: entry.width,
+                        height: entry.height,
+                    }),
+                    None => break,
+                }
+            }
+        }
+        if cached.len() == requested_len {
+            return Ok(Access::Ready(cached));
+        }
+
+        let volume = self.get_volume(id).await?;
+        if volume.is_failed() {
+            return Err(AppError::volume_unavailable(id));
+        }
+
+        // 缓存适用性统一由缓存决策判定；不适用缓存时回落到原包读取。
+        let mut cache_reader = None;
+        match self.compression_cache.decide(&volume) {
+            CacheDecision::UseCache(dir) => cache_reader = Some(io::read::open(VolumeKind::Folder, &dir)?),
+            CacheDecision::StartTask => match self.compression_cache.start_decompression(&volume).await {
+                Ok(task_id) => return Ok(Access::Accepted { task_id }),
+                Err(error) if error.kind == TaskErrorKind::FileRead => {
+                    self.persist_failure(id, VolumeFailureType::Open).await;
+                    return Err(AppError::volume_unavailable(id));
+                }
+                Err(error) => return Err(AppError::Internal(error.message)),
+            },
+            CacheDecision::ReadOriginal => {}
+        }
+
+        let reader = match cache_reader {
+            Some(reader) => reader,
+            None => self.open_reader(&volume).await?,
+        };
+        let pages = match reader.read_pages(start, end) {
+            Ok(pages) => pages,
+            Err(e @ AppError::BadRequest(_)) => return Err(e),
+            Err(_) => return Err(self.record_read_failure(id, start).await),
+        };
+        {
+            let mut c = self.page_cache.lock().unwrap();
+            for data in &pages {
+                c.put(
+                    (id, data.page_index),
+                    PageCacheEntry {
+                        bytes: data.bytes.clone(),
+                        mime: data.mime,
+                        width: data.width,
+                        height: data.height,
+                    },
+                );
+            }
+        }
+        Ok(Access::Ready(pages))
+    }
+
+    /// 取当前缩略图参数快照（最大边长与 JPEG 质量）。
+    ///
+    /// 单张按需路径每次生成都取当前值；批量任务在任务开始时调用一次、整批复用，使同批产物
+    /// 参数一致且可追溯——批内不随热更新变化，新值在下一批生效。
+    fn thumbnail_snapshot(&self) -> (u32, u8) {
+        let settings = self.settings.lock().unwrap();
+        (settings.thumbnail_max_edge, settings.thumbnail_jpeg_quality)
+    }
+
+    /// 生成（或返回已缓存的）单页缩略图，采用显式传入的参数。
+    ///
+    /// 磁盘已有该页缩略图时直接返回、不重新生成（参数变更不会使既有缩略图失效）；未命中则按
+    /// `params` 生成并回写。参数由调用方决定：单张按需路径传当前配置值，批量任务传任务开始时
+    /// 的快照。
+    async fn thumbnail_with_params(
+        &self,
+        id: i64,
+        page: usize,
+        params: (u32, u8),
+    ) -> Result<Vec<u8>, AppError> {
+        let (max_edge, jpeg_quality) = params;
+        let thumb_path = AppConfig::thumb_path(id, page);
+
+        if let Ok(bytes) = tokio::fs::read(&thumb_path).await {
+            return Ok(bytes);
+        }
+
+        // 磁盘未命中才打开卷：只校验失败位，不触发卷信息补齐
+        let volume = self.get_volume(id).await?;
+        if volume.is_failed() {
+            return Err(AppError::volume_unavailable(id));
+        }
+        // read_page 失败（open 已成功）：参数错误原样透传；
+        // 其余读取/解码失败（decode 发生在 io 层 decode_page 内，无法细分）→ Thumb 落位并返回统一错误。
+        let reader = self.open_reader(&volume).await?;
+        let data = match reader.read_page(page) {
+            Ok(d) => d,
+            Err(e @ AppError::BadRequest(_)) => return Err(e),
+            Err(_) => return Err(self.record_read_failure(id, page).await),
+        };
+
+        let img = match load_from_memory(&data.bytes) {
+            Ok(i) => i,
+            Err(_) => return Err(self.record_read_failure(id, page).await),
+        };
+
+        let (w, h) = (data.width, data.height);
+        let (nw, nh) = if w > h {
+            (max_edge, (h * max_edge / w).max(1))
+        } else {
+            ((w * max_edge / h).max(1), max_edge)
+        };
+
+        let resized = img.resize(nw, nh, FilterType::Triangle);
+        let rgb = resized.to_rgb8();
+        let (aw, ah) = rgb.dimensions();
+        let mut output = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut output, jpeg_quality);
+        if encoder.encode(rgb.as_raw(), aw, ah, image::ExtendedColorType::Rgb8).is_err() {
+            return Err(self.record_read_failure(id, page).await);
+        }
+
+        let _ = tokio::fs::create_dir_all(AppConfig::thumb_dir_for(id)).await;
+        let _ = tokio::fs::write(&thumb_path, &output).await;
+
+        Ok(output)
+    }
+
+    /// 单张按需缩略图：每次以当前配置参数生成。
+    pub async fn get_thumbnail(&self, id: i64, page: usize) -> Result<Vec<u8>, AppError> {
+        let params = self.thumbnail_snapshot();
+        self.thumbnail_with_params(id, page, params).await
+    }
+
+    // --------------------------- 批量缩略图生成 ---------------------------
+
+    pub async fn generate_all_thumbnails(self) -> Result<(), AppError> {
+        if self.generating.swap(true, Ordering::SeqCst) {
+            return Err(AppError::Conflict("缩略图生成任务已在执行中".into()));
+        }
+
+        // 任务开始时取一次参数快照，整批复用：批内不随热更新变化，新值在下一批生效
+        let params = self.thumbnail_snapshot();
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.run_thumbnail_batch(params).await;
+            this.generating.store(false, Ordering::SeqCst);
+        });
+
+        Ok(())
+    }
+
+    /// 执行一批缩略图生成：解析待处理集合，逐卷生成首页缩略图。
+    ///
+    /// 整批的每次生成都用传入的 `params`（任务开始时的快照），不在循环内逐张读缓存——
+    /// 一次任务即一个事务，同批产物参数一致、日志留痕可追溯。
+    async fn run_thumbnail_batch(&self, params: (u32, u8)) {
+        let mut on_disk: Vec<String> = Vec::new();
+        if let Ok(mut entries) = tokio::fs::read_dir(AppConfig::thumb_dir()).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                on_disk.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+
+        // 待处理集合 = 无缩略图目录的卷 ∪ 无指纹的卷：缺指纹的存量卷（已有封面）
+        // 也要被处理——缩略图磁盘命中不会打开卷，指纹只经打开卷的过程补算
+        let to_process: Vec<(i64,)> = if on_disk.is_empty() {
+            sqlx::query_as("SELECT id FROM volume")
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default()
+        } else {
+            let sql = format!(
+                "SELECT id FROM volume WHERE content_fingerprint IS NULL OR id NOT IN ({})",
+                on_disk.join(",")
+            );
+            sqlx::query_as(&sql)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default()
+        };
+
+        log::info!(
+            "批量缩略图任务开始：max_edge={}, jpeg_quality={}，待处理 {} 卷",
+            params.0,
+            params.1,
+            to_process.len()
+        );
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(to_process.len());
+        for (id,) in to_process {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let svc = self.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                // 打开层统一补齐（页数 / 索引 + 指纹）；随后缺封面卷生成缩略图时
+                // 复用缓存读取实现，整卷只构造一次读取实现
+                if let Err(e) = svc.ensure_open_state(id).await {
+                    log::debug!("[io] 批量处理打开失败: volume={}, err={}", id, e);
+                    return;
+                }
+                match svc.thumbnail_with_params(id, 0, params).await {
+                    Ok(_) => log::debug!("缩略图已生成: volume={}", id),
+                    Err(e) => log::warn!("缩略图生成失败: volume={}, err={}", id, e),
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+
+        log::info!("批量缩略图生成结束");
+    }
+
+    // --------------------------- 清理 ---------------------------
+
+    /// 按卷 ID 批量失效 io 读取实现缓存（不动页缓存与缩略图）。
+    ///
+    /// 卷的绑定路径被改写（移动 / 改名更新卷记录）或内容被原地改写（内容变更）后调用：前者
+    /// 缓存实现持有旧路径已失效、后者实现可能仍指向旧内容，移除后下次访问按当前路径重新构造。
+    /// 移动 / 改名内容未变，故页缓存与缩略图保持有效（内容变更的页缓存与缩略图另行清理）。
+    /// 不存在的 id 为 no-op；`open_locks` 中的打开锁条目随各自打开结束自行清理，此处无需处理。
+    pub fn invalidate_io_handles(&self, ids: &[i64]) {
+        let mut readers = self.readers.lock().unwrap();
+        for id in ids {
+            readers.remove(id);
+        }
+    }
+
+    /// 按卷 ID 批量删除页缓存条目。
+    pub fn purge_page_cache(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.page_cache.lock() {
+            g.remove_volumes(ids);
+        }
+    }
+
+    /// 按卷 ID 删除磁盘缩略图子目录（`<thumb_dir>/<id>/`）。
+    pub fn purge_thumbnails(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let dir = AppConfig::thumb_dir_for(*id);
+            if dir.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    log::error!("purge_thumbnails: rm {:?} failed: {}", dir, e);
+                }
+            }
+        }
+    }
+
+    /// 按卷 ID 批量清理该卷的全部缓存（页缓存 + 磁盘缩略图）。
+    ///
+    /// 内容变更 / 删卷后调用：卷内容已变或已删除，页缓存与缩略图均失效。空批为 no-op。
+    pub fn purge_caches(&self, ids: &[i64]) {
+        self.purge_page_cache(ids);
+        self.purge_thumbnails(ids);
+    }
+
+    /// 清空整个缩略图目录树。
+    pub fn purge_thumbnails_all(&self) {
+        let dir = AppConfig::thumb_dir();
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+        }
+    }
+
+    // --------------------------- 监控 ---------------------------
+
+    pub fn page_cache_stats(&self) -> PageCacheStats {
+        self.page_cache.lock().unwrap().stats()
+    }
+
+    pub fn io_cache_stats(&self) -> IOCacheStats {
+        let settings = self.settings.lock().unwrap();
+        IOCacheStats {
+            open_handles: self.readers.lock().unwrap().len(),
+            handle_ttl_secs: settings.io_handle_ttl.as_secs(),
+            sweep_interval_secs: settings.io_sweep_interval.as_secs(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::volume_kind::VolumeKind;
+
+    // ------------------- 失败卷标记（failure_mask）单测 -------------------
+
+    fn dummy_volume(failure_mask: i32) -> Volume {
+        Volume {
+            id: 1,
+            source_path: "/nonexistent/dummy.zip".into(),
+            library_root_id: None,
+            path_under_library_root: String::new(),
+            source_kind: VolumeKind::Zip,
+            display_title: "dummy".into(),
+            page_count: 0,
+            disk_usage: 0,
+            indexed: 0,
+            failure_mask,
+            mtime_ns: None,
+            volume_stat_sig: None,
+            content_fingerprint: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// 位匹配断言用（生产侧 `failed_by` 已移除）：mask 是否含指定失败类型位。
+    fn has_failure_bit(v: &Volume, kind: VolumeFailureType) -> bool {
+        (v.failure_mask as u32) & kind.value() != 0
+    }
+
+    /// 构造仅含失败状态过滤参数的卷清单查询。
+    fn failed_query(failed: Option<bool>) -> VolumeListQuery {
+        VolumeListQuery {
+            root: None,
+            q: None,
+            sort: None,
+            page: None,
+            per_page: None,
+            label: None,
+            failed,
+        }
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::service::tests::build_volume_filter::<用例>`。
+    mod build_volume_filter {
+        use super::*;
+
+        #[test]
+        fn failed_true_filters_only_failed_volumes() {
+            let (where_sql, _) = build_volume_filter(&failed_query(Some(true)));
+            assert_eq!(where_sql, "WHERE failure_mask != 0");
+        }
+
+        #[test]
+        fn failed_false_filters_only_non_failed_volumes() {
+            let (where_sql, _) = build_volume_filter(&failed_query(Some(false)));
+            assert_eq!(where_sql, "WHERE failure_mask = 0");
+        }
+
+        #[test]
+        fn failed_none_does_not_restrict_failure_state() {
+            let (where_sql, _) = build_volume_filter(&failed_query(None));
+            assert!(
+                where_sql.is_empty(),
+                "未设置失败状态时不应生成过滤子句：{where_sql}"
+            );
+            assert!(!where_sql.contains("failure_mask"));
+        }
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::service::tests::probe_volume::<用例>`。
+    mod probe_volume {
+        use super::*;
+
+        #[test]
+        fn missing_zip_path_returns_reason_text() {
+            let err = probe_volume(
+                VolumeKind::Zip,
+                Path::new("/nonexistent/jiance-probe-missing.zip"),
+            )
+            .expect_err("不存在的 zip 路径应返回失败原因");
+            assert!(!err.is_empty(), "失败原因文本不应为空");
+            assert!(err.contains("zip"), "失败原因应可读且指明卷格式：{err}");
+        }
+
+        #[test]
+        fn missing_folder_path_returns_reason_text() {
+            let err = probe_volume(
+                VolumeKind::Folder,
+                Path::new("/nonexistent/jiance-probe-missing-dir"),
+            )
+            .expect_err("不存在的目录应返回失败原因");
+            assert!(!err.is_empty(), "失败原因文本不应为空");
+        }
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::tests::is_failed::<用例>`。
+    mod is_failed {
+        use super::*;
+
+        #[test]
+        fn failure_predicate_behavior() {
+            // mask=0：任意失败位与按类型判定均为 false
+            let ok = dummy_volume(0);
+            assert!(!ok.is_failed());
+            assert!(!has_failure_bit(&ok, VolumeFailureType::Open));
+            assert!(!has_failure_bit(&ok, VolumeFailureType::Thumb));
+
+            // 仅 OPEN 位
+            let open_vol = dummy_volume(VolumeFailureType::Open.value() as i32);
+            assert!(open_vol.is_failed());
+            assert!(has_failure_bit(&open_vol, VolumeFailureType::Open));
+            assert!(!has_failure_bit(&open_vol, VolumeFailureType::Thumb));
+            // 多类型 OR 匹配等价于逐类型 OR
+            assert!(has_failure_bit(&open_vol, VolumeFailureType::Open)
+                || has_failure_bit(&open_vol, VolumeFailureType::Thumb));
+
+            // OPEN | THUMB 组合
+            let both = dummy_volume(
+                (VolumeFailureType::Open.value() | VolumeFailureType::Thumb.value()) as i32,
+            );
+            assert!(both.is_failed());
+            assert!(has_failure_bit(&both, VolumeFailureType::Open));
+            assert!(has_failure_bit(&both, VolumeFailureType::Thumb));
+
+            // set_failed 累积位
+            let mut v = dummy_volume(0);
+            v.set_failed(VolumeFailureType::Open);
+            assert!(has_failure_bit(&v, VolumeFailureType::Open));
+            v.set_failed(VolumeFailureType::Thumb);
+            assert!(has_failure_bit(&v, VolumeFailureType::Thumb));
+            assert_eq!(
+                v.failure_mask,
+                (VolumeFailureType::Open.value() | VolumeFailureType::Thumb.value()) as i32
+            );
+        }
+    }
+}

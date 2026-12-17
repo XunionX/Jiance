@@ -1,0 +1,102 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+:root {
+  --window-width: 1100px;
+  --window-height: 720px;
+
+  --sidebar-width: 50px;
+  --sidebar-icon-size: 32px;
+  --sidebar-cell-size: 42px;
+  --sidebar-padding: 4px;
+  --sidebar-top-margin: 8px;
+  --sidebar-border-radius: 4px;
+  --sidebar-hover-light: rgba(0, 0, 0, 0.12);
+  --sidebar-hover-dark: rgba(255, 255, 255, 0.22);
+  --sidebar-pressed-light: rgba(0, 0, 0, 0.22);
+  --sidebar-pressed-dark: rgba(255, 255, 255, 0.36);
+
+  --cover-width: 120px;
+  --cover-height: 160px;
+  --cover-border: 1px solid #555;
+  --cover-gap: 8px;
+  --cover-grid-padding: 4px;
+  --cover-selected-border: 2px solid #4a9eff;
+  --cover-selected-bg: rgba(74, 158, 255, 0.28);
+  --cover-border-radius: 6px;
+  --cover-caption-font-size: 14px;
+  --cover-caption-gap: 4px;
+
+  --toolbar-padding: 4px;
+  --toolbar-spacing: 8px;
+  --toolbar-layout-min-width: 160px;
+  --toolbar-root-min-width: 140px;
+  --toolbar-root-max-width: 280px;
+  --toolbar-filter-min-width: 200px;
+  --toolbar-filter-max-width: 360px;
+
+  --row-card-border: 1px solid #555;
+  --row-card-border-radius: 6px;
+  --row-selected-border: 5px solid #4a9eff;
+  --row-slot-gap: 10px;
+  --row-card-min-height: 180px;
+
+  --reader-chrome-bg: rgba(0, 0, 0, 0.55);
+  --reader-chrome-combo-bg: rgba(55, 55, 55, 0.86);
+  --reader-chrome-combo-dropdown-bg: #2a2a2a;
+  --reader-chrome-combo-selected-bg: #444;
+  --reader-chrome-text: #f0f0f0;
+  --reader-chrome-border: #666;
+  --reader-chrome-border-radius: 6px;
+  --reader-chrome-combo-border-radius: 4px;
+  --reader-chrome-margin: 12px;
+  --reader-chrome-spacing: 10px;
+  --reader-chrome-font-size: 13px;
+  --reader-toast-bg: rgba(0, 0, 0, 0.72);
+  --reader-toast-text: #f5f5f5;
+  --reader-toast-border-radius: 10px;
+  --reader-toast-padding: 16px 24px;
+  --reader-toast-font-size: 15px;
+  --reader-toast-duration: 2000ms;
+  --reader-empty-text: #c8c8c8;
+  --reader-empty-font-size: 16px;
+  --reader-initial-width: 980px;
+  --reader-initial-height: 720px;
+
+  --hr-color: #555;
+
+  --color-accent: #4a9eff;
+  --color-accent-hover: #3a8eef;
+  --color-border: #555;
+  --color-text-secondary: #888;
+  --color-bg-primary: #1e1e1e;
+  --color-bg-secondary: #2d2d2d;
+  --color-bg-overlay: rgba(0, 0, 0, 0.6);
+  --color-bg-hover: rgba(255, 255, 255, 0.08);
+  --color-text-primary: #e0e0e0;
+
+  --border-radius-sm: 3px;
+  --line-height-base: 1.5;
+
+  --font-size-sm: 12px;
+  --font-size-base: 13px;
+  --font-size-md: 14px;
+
+  --font-default: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --title-font-size: 24px;
+
+  --pager-margins: 8px 4px;
+  --pager-spacing: 6px;
+  --pager-label-min-width: 120px;
+
+  /* z 轴层级阶梯（全局约定，由低到高）：
+     悬停面板 < 常驻控件 < 模态 < 全局覆盖 < 全局提示 < 新手引导 */
+  --z-panel: 100; /* 悬停/辅助面板：卷导航浮窗、卡片预览、失败提示 */
+  --z-chrome: 200; /* 常驻控件：侧栏、阅读器状态栏、自动播放指示器 */
+  --z-modal: 1000; /* 模态遮罩/面板（模态内面板 = 本层 + 1） */
+  --z-global: 9000; /* 全局覆盖：扫描进度、能力门 */
+  --z-toast: 9100; /* 全局提示 */
+  /* 新手引导：10000 起（OnboardingTour 的 10020~10022 即此层，保持原值） */
+}

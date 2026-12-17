@@ -1,0 +1,320 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/* 浮层容器：回靠阅读区右下角、尺寸随内容（不铺满不拉伸），距阅读区右缘与下缘
+   reader-chrome-margin；不接收指针事件，控件行为流内子节点，
+   卷信息浮窗在其上渲染 */
+.overlay {
+  position: absolute;
+  right: var(--reader-chrome-margin);
+  bottom: var(--reader-chrome-margin);
+  max-width: calc(100% - var(--reader-chrome-margin) * 2);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+/* 控件行：回靠右下角、宽度随内容；三组控件相邻排布，整行垫半透明黑底板
+   （--reader-chrome-bg、圆角同卷信息浮窗）；底板空白不接收指针事件，点击穿透到
+   阅读区，仅分组容器与其中控件可点击。
+   层叠：按全局 z 阶梯浮于悬停面板层之上——卷导航在阅读区右侧/底部铺开时控件仍可点击；
+   低于模态层（卷信息浮窗遮罩与面板、自动播放面板等）；阶梯定义见 styles/variables.css */
+.status {
+  position: relative;
+  z-index: var(--z-chrome);
+  display: flex;
+  align-items: center;
+  gap: 15px; /* 组间间距：略大于组内 --reader-chrome-spacing（10px），保留分组可辨识性 */
+  pointer-events: none;
+  background-color: var(--reader-chrome-bg);
+  border-radius: var(--reader-chrome-border-radius);
+}
+
+/* 分组容器：承载组内控件并接收指针事件（组内间距为 reader-chrome-spacing） */
+.group {
+  display: flex;
+  align-items: center;
+  gap: var(--reader-chrome-spacing);
+  pointer-events: auto;
+}
+
+.infoButton {
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--border-radius-sm);
+  background: transparent;
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+  line-height: 1;
+  cursor: pointer;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.infoButton:hover {
+  background-color: var(--color-bg-hover);
+}
+
+/* 图标统一规格：按钮图标一律为 16px 内联 SVG 并共用本类（同一 16×16 viewBox、
+   stroke 规格，几何居中）；图标按钮内边距一律 0 8px、盒高 28px，不逐图标补偿。
+   底板半透明、亮画面仍会透出，保留双层深色投影描边（双重以加浓） */
+.icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+
+/* 全屏遮罩：外部点击关闭浮窗的唯一入口；覆盖整个视口（含状态栏区域），
+   点击由遮罩自身消费，不穿透到下层控件 */
+.infoBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  pointer-events: auto;
+  background-color: var(--color-bg-overlay);
+}
+
+/* 卷信息浮窗：自控件行上方展开（浮窗底边距控件行上缘 6px）、右缘与控件行右缘对齐
+   （即距阅读区右缘 reader-chrome-margin；相对浮层容器定位，不进入控件行 flex 布局）；
+   内容过长时内部滚动，整窗保持视口内 */
+.infoPopup {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: calc(var(--z-modal) + 1);
+  pointer-events: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: min(260px, 100%);
+  max-width: min(440px, 100%);
+  max-height: calc(100vh - 160px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  background-color: var(--reader-chrome-bg);
+  border: 1px solid var(--reader-chrome-border);
+  border-radius: var(--reader-chrome-border-radius);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+}
+
+.infoTitle {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.infoRow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.infoKey {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.infoValue {
+  min-width: 0;
+  white-space: normal;
+  word-break: break-all;
+}
+
+.infoLabels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.infoLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--reader-chrome-border);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.infoLabelDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--reader-chrome-border);
+}
+
+/* 标签类型颜色标识：三种类型各有强调色，未匹配类型沿用基础边框色 */
+.infoLabel.typePath {
+  border-color: #6a9fd8;
+}
+
+.infoLabelDot.typePath {
+  background: #6a9fd8;
+}
+
+.infoLabel.typeBracket {
+  border-color: #9a7dcc;
+}
+
+.infoLabelDot.typeBracket {
+  background: #9a7dcc;
+}
+
+.infoLabel.typeManual {
+  border-color: #5a9a7a;
+}
+
+.infoLabelDot.typeManual {
+  background: #5a9a7a;
+}
+
+.backButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 14px;
+  color: var(--reader-chrome-text);
+  border-radius: var(--border-radius-sm);
+  white-space: nowrap;
+}
+
+.backButton:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.combo {
+  min-width: 7em;
+  height: 28px;
+  padding: 0 8px;
+  background-color: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--border-radius-sm);
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+}
+
+.combo option {
+  background-color: var(--reader-chrome-combo-dropdown-bg);
+}
+
+.readerPagerNav button {
+  height: 28px;
+  padding: 0 8px;
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+  /* 底板半透明、亮画面仍会透出：页码文字（数字与「/」）保留双层深色文字描边（双重以加浓） */
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+
+/* 阅读器作用域内的两侧箭头为纯图标按钮：水平内边距归零，内容盒完整容纳 16px 图标；
+   页码按钮与输入框保持 0 8px 文本内边距 */
+.readerPagerNav > button:first-child,
+.readerPagerNav > button:last-child {
+  padding: 0;
+}
+
+/* 两侧箭头图标与状态栏图标同规格：底板半透明、亮画面仍会透出，保留深色投影描边
+   （双重以加浓） */
+.readerPagerNav svg {
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+
+.readerPagerNav button:hover:not(:disabled) {
+  background-color: var(--color-bg-hover);
+}
+
+.readerPagerNav input {
+  height: 28px;
+  padding: 0 8px;
+  background-color: var(--color-bg-secondary);
+  border-color: var(--color-border);
+  color: var(--reader-chrome-text);
+  font-size: var(--reader-chrome-font-size);
+}
+
+.autoPlayBtn {
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--border-radius-sm);
+  background: transparent;
+  color: var(--reader-chrome-text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.autoPlayBtn:hover {
+  background-color: var(--color-bg-hover);
+}
+
+/* 自动翻译开关：与自动播放按钮同规格；开关打开时图标高亮为强调色 */
+.translateButton {
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--border-radius-sm);
+  background: transparent;
+  color: var(--reader-chrome-text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.translateButton:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.translateButton[data-active='true'] {
+  color: var(--color-accent);
+}
+
+/* 图片工具栏开关：与自动翻译开关同规格（按钮盒、悬停底衬与打开高亮一致） */
+.toolbarButton {
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--border-radius-sm);
+  background: transparent;
+  color: var(--reader-chrome-text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.toolbarButton:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.toolbarButton[data-active='true'] {
+  color: var(--color-accent);
+}
+
+

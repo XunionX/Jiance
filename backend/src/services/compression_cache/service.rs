@@ -1,0 +1,653 @@
+// Copyright 2026 Arayuz
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! 压缩包缓存设置应用与逐条目录迁移编排。
+//!
+//! 能力：
+//! - 校验并原子应用缓存目录、读取阈值与磁盘容量配置
+//! - 以串行循环逐卷迁移缓存，失败卷在本轮后续选择中被排除
+//! - 在启动与新触发后执行迁移，在清空目录时保留在途迁移
+//! - 解压前按解压后总大小准入容量，并按最近使用时间淘汰其他卷
+//! - 执行单卷解压与落位
+//! - 提供读取入口的缓存决策（原包 / 缓存目录 / 发起解压任务）
+//! - 确保同卷至多一个未结束的解压任务，创建后启动并返回任务 id
+//! - 周期刷写缓存账目并提供退出刷写入口
+//!
+//! 契约：
+//! - 设置校验与非空目录目标刷新成功后发布新配置，并在后台触发迁移
+//! - 源缺失且目标存在时登记实际目录；两者缺失时结束本轮迁移
+//! - 新触发使旧循环在当前单卷任务结束后退出，新循环按最新目标重新开始
+//! - 清空目录只停用缓存，不打断已启动迁移；迁移继续收敛到本轮目标
+//!
+//! 边界：不执行页面读取。设计见 `docs/大型压缩包图片缓存.md`。
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::db::SyncDatabase;
+use crate::error::AppError;
+use crate::models::compression_cache::CacheDecision;
+use crate::models::compression_cache::{DEFAULT_CACHE_DIR, DEFAULT_CAPACITY_BYTES, DEFAULT_THRESHOLD_BYTES, KEY_CACHE_DIR, KEY_CAPACITY, KEY_THRESHOLD, MODULE_NAME};
+use crate::models::settings::SettingsUpdateHandler;
+use crate::models::task::{CreateTaskRequest, StopSignal, TaskErrorInfo, TaskErrorKind, TaskListQuery, TaskStatus};
+use crate::models::volume::Volume;
+use crate::models::volume_event::{DeferredTask, EventContext, VolumeContentChangedEvent, VolumeEventHandler, VolumeRemovedEvent};
+use crate::models::volume_kind::VolumeKind;
+use crate::services::library::LibraryService;
+use crate::services::task::TaskService;
+use crate::util::settings::parse_bounded_integer;
+
+use super::export;
+use super::mover::move_volumes;
+use super::state::{CacheStateEntry, CompressionCacheStateStore};
+
+/// 压缩包缓存目录迁移任务类型。
+const MIGRATION_TASK_TYPE: &str = "compression_cache_move";
+
+/// 压缩包解压任务类型。
+const DECOMPRESSION_TASK_TYPE: &str = "decompression";
+
+/// 解压任务标签键：所属卷 id。
+const TAG_VOLUME_ID: &str = "volume_id";
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const TIB: u64 = 1024 * GIB;
+const MIN_THRESHOLD_BYTES: u64 = MIB;
+const MAX_THRESHOLD_BYTES: u64 = TIB;
+const MIN_CAPACITY_BYTES: u64 = GIB;
+const MAX_CAPACITY_BYTES: u64 = 1048576 * GIB;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(super) struct CacheConfig {
+    cache_dir: String,
+    threshold: u64,
+    capacity: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: DEFAULT_CACHE_DIR.to_owned(),
+            threshold: DEFAULT_THRESHOLD_BYTES,
+            capacity: DEFAULT_CAPACITY_BYTES,
+        }
+    }
+}
+
+/// 压缩包缓存运行时服务，自持配置、账目与迁移任务。
+#[derive(Clone)]
+pub struct CompressionCacheService {
+    state: CompressionCacheStateStore,
+    task_service: TaskService,
+    library: LibraryService,
+    pool: SqlitePool,
+    sync_db: SyncDatabase,
+    config: Arc<Mutex<CacheConfig>>,
+    migration_lock: Arc<AsyncMutex<()>>,
+    migration_generation: Arc<AtomicU64>,
+    decompression_guard: Arc<AsyncMutex<()>>,
+    initialized: Arc<AtomicBool>,
+}
+
+impl CompressionCacheService {
+    /// 接收启动装配提供的缓存账目、配置与运行时依赖，不启动后台任务。
+    pub(super) fn new(
+        state: CompressionCacheStateStore,
+        task_service: TaskService,
+        library: LibraryService,
+        pool: SqlitePool,
+        sync_db: SyncDatabase,
+        config: CacheConfig,
+    ) -> Self {
+        Self {
+            state,
+            task_service,
+            library,
+            pool,
+            sync_db,
+            config: Arc::new(Mutex::new(config)),
+            migration_lock: Arc::new(AsyncMutex::new(())),
+            migration_generation: Arc::new(AtomicU64::new(0)),
+            decompression_guard: Arc::new(AsyncMutex::new(())),
+            initialized: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 返回内容变更事件的缓存清理处理方：每次调用生成新对象，与服务工作于同一账目。
+    pub fn content_changed_handler(&self) -> Arc<dyn VolumeEventHandler<VolumeContentChangedEvent>> {
+        struct Cleanup {
+            service: CompressionCacheService,
+        }
+
+        #[async_trait]
+        impl VolumeEventHandler<VolumeContentChangedEvent> for Cleanup {
+            fn name(&self) -> &'static str {
+                "压缩包缓存状态清理"
+            }
+
+            async fn handle(&self, ctx: &mut EventContext<'_>, events: &[VolumeContentChangedEvent]) -> Result<(), AppError> {
+                let ids: Vec<i64> = events.iter().map(|event| event.id).filter(|id| self.service.state.contains(*id)).collect();
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                let service = self.service.clone();
+                ctx.defer(DeferredTask::new("压缩包缓存状态清理", move || {
+                    tokio::spawn(async move {
+                        service.purge_cached_volumes(&ids).await;
+                    });
+                }));
+                Ok(())
+            }
+        }
+
+        Arc::new(Cleanup { service: self.clone() })
+    }
+
+    /// 返回删卷事件的缓存清理处理方：每次调用生成新对象，与服务工作于同一账目。
+    pub fn removed_handler(&self) -> Arc<dyn VolumeEventHandler<VolumeRemovedEvent>> {
+        struct Cleanup {
+            service: CompressionCacheService,
+        }
+
+        #[async_trait]
+        impl VolumeEventHandler<VolumeRemovedEvent> for Cleanup {
+            fn name(&self) -> &'static str {
+                "压缩包缓存状态清理"
+            }
+
+            async fn handle(&self, ctx: &mut EventContext<'_>, events: &[VolumeRemovedEvent]) -> Result<(), AppError> {
+                let ids: Vec<i64> = events.iter().map(|event| event.id).filter(|id| self.service.state.contains(*id)).collect();
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                let service = self.service.clone();
+                ctx.defer(DeferredTask::new("压缩包缓存状态清理", move || {
+                    tokio::spawn(async move {
+                        service.purge_cached_volumes(&ids).await;
+                    });
+                }));
+                Ok(())
+            }
+        }
+
+        Arc::new(Cleanup { service: self.clone() })
+    }
+
+    /// 幂等启动账目周期刷写，并在首次调用时触发一次缓存迁移循环。
+    pub async fn initialize(&self) {
+        if self.initialized.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(FLUSH_INTERVAL).await;
+                if let Err(err) = state.flush().await {
+                    log::error!("压缩包缓存账目周期刷写失败：{}", err);
+                }
+            }
+        });
+
+        self.migration_generation.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        tokio::spawn(async move { service.run_migration_loop().await });
+    }
+
+    /// 立即刷写全部脏缓存账目。
+    pub async fn flush(&self) -> Result<(), sqlx::Error> {
+        self.state.flush().await
+    }
+
+    /// 判定该卷读取的缓存决策。
+    ///
+    /// 判定顺序（命中即停）：folder 卷不进入缓存；缓存目录为空（功能停用）或卷源文件大小小于读取阈值时
+    /// 直接读原包；以上判定都不查账目。否则查一次账目：实际目录已写入且目录存在时使用缓存并更新最近使用时间，
+    /// 已索引时发起解压任务，其余读原包。
+    /// 只读缓存配置与账目，不查询卷表，也不打开压缩包。
+    pub fn decide(&self, volume: &Volume) -> CacheDecision {
+        if volume.source_kind == VolumeKind::Folder {
+            return CacheDecision::ReadOriginal;
+        }
+        let config = self.config.lock().unwrap();
+        if config.cache_dir.is_empty() {
+            return CacheDecision::ReadOriginal;
+        }
+        let threshold = config.threshold;
+        drop(config);
+        let size_bytes = std::fs::metadata(&volume.source_path).map(|m| m.len()).unwrap_or(0);
+        if size_bytes < threshold {
+            return CacheDecision::ReadOriginal;
+        }
+        match self.state.entry(volume.id) {
+            Some(entry) if !entry.current_dir.is_empty() && Path::new(&entry.current_dir).is_dir() => {
+                self.state.touch(volume.id);
+                CacheDecision::UseCache(PathBuf::from(entry.current_dir))
+            }
+            _ if volume.indexed != 0 => CacheDecision::StartTask,
+            _ => CacheDecision::ReadOriginal,
+        }
+    }
+
+    /// 发起该卷的解压任务，返回任务 id。
+    ///
+    /// 同卷至多一个未结束任务：按任务类型与 `volume_id` 标签一次查询任务列表后判断：
+    /// 存在未结束任务（`Created` / `Pending` / `Running`）时直接返回该任务 id；
+    /// 否则取最新的失败任务（列表按任务标识升序，即逆序首个 `Failed`）的错误信息，
+    /// 只有文件读取失败才返回该错误；其他失败忽略，继续创建任务重试。
+    /// 均未命中时创建带同一标签的任务，启动成功后返回该任务 id；启动失败时返回错误。
+    /// 全程持有异步创建锁，避免并发请求创建两个任务；缓存目录为空（功能停用）时返回错误。
+    /// 启动后不查询、不等待任务执行结束。
+    pub async fn start_decompression(&self, volume: &Volume) -> Result<String, TaskErrorInfo> {
+        if self.config.lock().unwrap().cache_dir.is_empty() {
+            return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
+        }
+
+        let _guard = self.decompression_guard.lock().await;
+
+        let tags = HashMap::from([(TAG_VOLUME_ID.to_owned(), volume.id.to_string())]);
+        let query = TaskListQuery {
+            task_type: Some(DECOMPRESSION_TASK_TYPE.to_owned()),
+            statuses: Vec::new(),
+            tags: tags.clone(),
+        };
+        let views = self.task_service.list_tasks(&query);
+        if let Some(view) = views.iter().find(|view| matches!(view.status(), TaskStatus::Created | TaskStatus::Pending | TaskStatus::Running)) {
+            return Ok(view.task_id());
+        }
+        if let Some(error) = views
+            .iter()
+            .rev()
+            .filter(|view| view.status() == TaskStatus::Failed)
+            .find_map(|view| view.error())
+            .filter(|error| error.kind == TaskErrorKind::FileRead)
+        {
+            return Err(error);
+        }
+
+        let service = self.clone();
+        let volume_owned = volume.clone();
+        let view = self
+            .task_service
+            .create_task(
+                CreateTaskRequest {
+                    task_type: DECOMPRESSION_TASK_TYPE.to_owned(),
+                    tags,
+                    details: None,
+                },
+                async move |_, signal| service.decompress(&volume_owned, signal).await,
+            )
+            .map_err(|err| TaskErrorInfo::internal(format!("创建卷 {} 的解压任务失败：{}", volume.id, err)))?;
+
+        if let Err(err) = self.task_service.start(&view.task_id()) {
+            return Err(TaskErrorInfo::internal(format!("启动卷 {} 的解压任务 {} 失败：{}", volume.id, view.task_id(), err)));
+        }
+
+        Ok(view.task_id())
+    }
+
+    /// 执行该卷的解压与落位流程，成功返回时正式目录已发布且缓存账目已写入。
+    ///
+    /// 按解压后总大小完成容量准入后，一次导出到临时目录，再重命名发布正式目录并写缓存账目；
+    /// 失败时返回错误类型与错误内容，不发布正式目录、不写缓存账目，并清理临时目录。
+    /// 卷文件读取类失败返回 `FileRead`，其余失败返回 `Internal`。
+    /// 设计见 `docs/大型压缩包图片缓存.md`。
+    pub(crate) async fn decompress(&self, volume: &Volume, signal: StopSignal) -> Result<(), TaskErrorInfo> {
+        let cache_root = self.config.lock().unwrap().cache_dir.clone();
+        if cache_root.is_empty() {
+            return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
+        }
+        let cache_root = PathBuf::from(cache_root);
+        let source = PathBuf::from(&volume.source_path);
+        let temp = cache_root.join(format!(".archive-tmp-{}", volume.id));
+        let final_dir = cache_root.join(volume.id.to_string());
+
+        if signal.is_stopped() {
+            let stale = temp.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&stale)).await;
+            return Err(TaskErrorInfo::stopped());
+        }
+
+        let result = async {
+            let kind = volume.source_kind;
+            let volume_id = volume.id;
+            let open_path = source.clone();
+            let (handle, size) = tokio::task::spawn_blocking(move || {
+                let handle = export::open(kind, open_path).map_err(|err| TaskErrorInfo {
+                    kind: TaskErrorKind::FileRead,
+                    message: format!("打开卷 {volume_id} 的导出句柄失败：{err}"),
+                })?;
+                let size = handle.decompressed_size().map_err(|err| TaskErrorInfo {
+                    kind: TaskErrorKind::FileRead,
+                    message: format!("读取卷 {volume_id} 的解压后总大小失败：{err}"),
+                })?;
+                Ok::<_, TaskErrorInfo>((handle, size))
+            })
+            .await
+            .map_err(|err| TaskErrorInfo::internal(format!("准备卷 {volume_id} 的导出句柄的阻塞任务失败：{err}")))??;
+
+            self.ensure_capacity(volume.id, size).await.map_err(TaskErrorInfo::internal)?;
+
+            for (dir, what) in [(&temp, "解压临时目录"), (&final_dir, "残留缓存目录")] {
+                match std::fs::metadata(dir) {
+                    Ok(_) => {
+                        let stale = dir.clone();
+                        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&stale))
+                            .await
+                            .map_err(|err| TaskErrorInfo::internal(format!("清理卷 {} 的{what}的阻塞任务失败：{err}", volume.id)))?
+                            .map_err(|err| TaskErrorInfo::internal(format!("清理卷 {} 的{what}失败：{err}", volume.id)))?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(TaskErrorInfo::internal(format!("检查卷 {} 的{what}失败：{err}", volume.id)));
+                    }
+                }
+            }
+            std::fs::create_dir_all(&temp).map_err(|err| TaskErrorInfo::internal(format!("创建卷 {} 的解压临时目录失败：{err}", volume.id)))?;
+
+            let target = temp.clone();
+            tokio::task::spawn_blocking(move || handle.export_images(&target))
+                .await
+                .map_err(|err| TaskErrorInfo::internal(format!("导出卷 {} 图片的阻塞任务失败：{err}", volume.id)))?
+                .map_err(|err| TaskErrorInfo {
+                    kind: TaskErrorKind::FileRead,
+                    message: format!("导出卷 {} 图片失败：{err}", volume.id),
+                })?;
+
+            let size_dir = temp.clone();
+            let cached_bytes = tokio::task::spawn_blocking(move || crate::util::fs::directory_size(&size_dir, None))
+                .await
+                .map_err(|err| TaskErrorInfo::internal(format!("统计卷 {} 的缓存图片大小的阻塞任务失败：{err}", volume.id)))?
+                .map_err(|err| TaskErrorInfo::internal(format!("统计卷 {} 的缓存图片大小失败：{err}", volume.id)))?;
+
+            if signal.is_stopped() {
+                let stale = temp.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&stale)).await;
+                return Err(TaskErrorInfo::stopped());
+            }
+
+            std::fs::rename(&temp, &final_dir).map_err(|err| TaskErrorInfo::internal(format!("发布卷 {} 缓存目录失败：{err}", volume.id)))?;
+
+            self.state
+                .upsert(volume.id, cached_bytes as i64, final_dir.to_string_lossy().into_owned())
+                .await
+                .map_err(|err| TaskErrorInfo::internal(format!("写入卷 {} 的缓存账目失败：{err}", volume.id)))?;
+
+            Ok(())
+        }
+        .await;
+
+        if result.is_err() {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&temp)).await;
+        }
+        result
+    }
+
+    /// 解压前按解压后总大小做容量准入，必要时按 LRU 淘汰其他卷。
+    ///
+    /// 解压后总大小超过容量上限时直接返回错误，不淘汰任何卷；否则反复淘汰最近使用时间最小的
+    /// 其他卷，直到账目总大小加上 `size_bytes` 不超过容量上限。每个被淘汰卷的正式目录、
+    /// 账目行与内存账目一并清除；单卷清理失败只记日志，不中断淘汰。当前卷不作为淘汰候选。
+    async fn ensure_capacity(&self, volume_id: i64, size_bytes: u64) -> Result<(), String> {
+        let capacity = self.config.lock().unwrap().capacity;
+        if size_bytes > capacity {
+            return Err(format!("压缩包解压后总大小 {size_bytes} 字节超过缓存容量上限 {capacity} 字节"));
+        }
+
+        loop {
+            let total_bytes = u64::try_from(self.state.total_bytes()).unwrap_or(u64::MAX);
+            if total_bytes.saturating_add(size_bytes) <= capacity {
+                return Ok(());
+            }
+
+            let Some(victim) = self.state.least_recently_used(volume_id) else {
+                return Err(format!("缓存容量不足：当前总占用 {total_bytes} 字节，本卷所需 {size_bytes} 字节，容量上限 {capacity} 字节，且没有其他可淘汰的缓存卷"));
+            };
+
+            self.purge_cached_volumes(&[victim]).await;
+        }
+    }
+
+    /// 清理这些卷的缓存：删除正式目录与临时目录、删除账目行并清除内存账目。
+    ///
+    /// 逐卷处理，任一步失败只记日志并继续。
+    async fn purge_cached_volumes(&self, ids: &[i64]) {
+        for &id in ids {
+            let mut directories = Vec::new();
+            if let Some(entry) = self.state.entry(id) {
+                if !entry.current_dir.is_empty() {
+                    directories.push(PathBuf::from(entry.current_dir));
+                }
+            }
+            let cache_dir = self.config.lock().unwrap().cache_dir.clone();
+            if !cache_dir.is_empty() {
+                directories.push(PathBuf::from(&cache_dir).join(format!(".archive-tmp-{id}")));
+            }
+            for path in directories {
+                if !path.exists() {
+                    continue;
+                }
+                let directory = path.display().to_string();
+                match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => log::error!("删除卷 {id} 的缓存目录 {directory} 失败：{err}"),
+                    Err(err) => log::error!("执行删除卷 {id} 的缓存目录 {directory} 的阻塞任务失败：{err}"),
+                }
+            }
+            if let Err(err) = self.sync_db.execute_sync(
+                "DELETE FROM compression_cache_state WHERE volume_id = ?",
+                &[&id],
+            ) {
+                log::error!("删除卷 {id} 的缓存账目失败：{err}");
+            }
+            self.state.forget(&[id]);
+        }
+    }
+
+    fn validate_cache_dir(&self, raw_cache_dir: &str) -> Result<String, String> {
+        let cache_dir = raw_cache_dir.trim().to_owned();
+        if cache_dir.is_empty() {
+            return Ok(cache_dir);
+        }
+
+        let raw = cache_dir.trim();
+        let candidate_path = std::fs::canonicalize(raw).map_err(|err| format!("缓存目录无法访问「{raw}」：{err}"))?;
+        let metadata = std::fs::metadata(&candidate_path).map_err(|err| format!("无法读取缓存目录元数据「{}」：{}", candidate_path.display(), err))?;
+        if !metadata.is_dir() {
+            return Err(format!("缓存目录不是目录：{raw}"));
+        }
+
+        let library_roots = self.library.list_library_roots().map_err(|err| match err {
+            AppError::Internal(message) => message,
+            error => error.to_string(),
+        })?;
+        for library_root in library_roots {
+            if library_root.path.trim().is_empty() {
+                continue;
+            }
+            let root = match std::fs::canonicalize(&library_root.path) {
+                Ok(path) => path,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(format!("无法解析库根路径「{}」：{}", library_root.path, err));
+                }
+            };
+            if candidate_path.starts_with(&root) {
+                return Err(format!("缓存目录「{}」不能位于库根「{}」内", candidate_path.display(), root.display()));
+            }
+        }
+
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|err| format!("无法生成缓存目录探测文件名：{}", err))?;
+        let probe = candidate_path.join(format!(".jiance-compression-cache-write-test-{}-{}", std::process::id(), timestamp.as_nanos()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|err| format!("缓存目录不可写「{}」：{}", candidate_path.display(), err))?;
+        drop(file);
+        std::fs::remove_file(&probe).map_err(|err| format!("无法删除缓存目录探测文件「{}」：{}", probe.display(), err))?;
+        Ok(candidate_path.to_string_lossy().into_owned())
+    }
+
+    fn validate_threshold(&self, raw: &str) -> Result<u64, String> {
+        parse_bounded_integer(raw, MIN_THRESHOLD_BYTES, MAX_THRESHOLD_BYTES).map_err(|err| format!("设置 {MODULE_NAME}.{KEY_THRESHOLD} 的{err}"))
+    }
+
+    fn validate_capacity(&self, raw: &str) -> Result<u64, String> {
+        parse_bounded_integer(raw, MIN_CAPACITY_BYTES, MAX_CAPACITY_BYTES).map_err(|err| format!("设置 {MODULE_NAME}.{KEY_CAPACITY} 的{err}"))
+    }
+
+    fn update_cache_dir(&self, cache_dir: String) -> Result<(), String> {
+        let should_migrate = {
+            let mut config = self.config.lock().unwrap();
+            let should_migrate = config.cache_dir != cache_dir && !cache_dir.is_empty();
+            if should_migrate {
+                let separator = std::path::MAIN_SEPARATOR.to_string();
+                self.sync_db
+                    .execute_sync("UPDATE compression_cache_state SET target_dir = rtrim(?, ?) || ? || volume_id", &[&cache_dir, &separator.as_str(), &separator.as_str()])
+                    .map_err(|err| format!("刷新压缩包缓存目标目录失败：{err}"))?;
+            }
+            config.cache_dir = cache_dir;
+            should_migrate
+        };
+
+        if should_migrate {
+            self.migration_generation.fetch_add(1, Ordering::SeqCst);
+            let service = self.clone();
+            tokio::spawn(async move { service.run_migration_loop().await });
+        }
+        Ok(())
+    }
+
+    fn update_threshold(&self, threshold: u64) {
+        self.config.lock().unwrap().threshold = threshold;
+    }
+
+    fn update_capacity(&self, capacity: u64) {
+        self.config.lock().unwrap().capacity = capacity;
+    }
+
+    async fn run_migration_loop(&self) {
+        let _migration_guard = self.migration_lock.lock().await;
+        let generation = self.migration_generation.load(Ordering::SeqCst);
+        let mut failed_ids = Vec::new();
+        loop {
+            if generation != self.migration_generation.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let mut sql = "SELECT volume_id, size_bytes, last_used_at, current_dir, target_dir \
+                 FROM compression_cache_state \
+                 WHERE current_dir != target_dir"
+                .to_owned();
+            if !failed_ids.is_empty() {
+                let placeholders = std::iter::repeat_n("?", failed_ids.len()).collect::<Vec<_>>().join(",");
+                sql.push_str(&format!(" AND volume_id NOT IN ({placeholders})"));
+            }
+            sql.push_str(" ORDER BY volume_id ASC LIMIT 1");
+
+            let mut query = sqlx::query_as::<_, CacheStateEntry>(&sql);
+            for volume_id in &failed_ids {
+                query = query.bind(volume_id);
+            }
+            let entry = match query.fetch_optional(&self.pool).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return,
+                Err(err) => {
+                    log::error!("读取压缩包缓存迁移条目失败：{}", err);
+                    return;
+                }
+            };
+            if generation != self.migration_generation.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let move_entry = entry.clone();
+            let view = match self.task_service.create_task(
+                CreateTaskRequest {
+                    task_type: MIGRATION_TASK_TYPE.to_owned(),
+                    tags: HashMap::new(),
+                    details: None,
+                },
+                async move |shared_task, _| {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let entries = [move_entry];
+                        move_volumes(&entries)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(())) => {
+                            shared_task.lock().unwrap().progress = 1.0;
+                            Ok(())
+                        }
+                        Ok(Err(reason)) => Err(TaskErrorInfo::internal(reason)),
+                        Err(err) => Err(TaskErrorInfo::internal(format!("压缩包缓存迁移阻塞任务执行失败：{}", err))),
+                    }
+                },
+            ) {
+                Ok(view) => view,
+                Err(err) => {
+                    log::error!("执行压缩包缓存迁移条目 {} 失败：创建压缩包缓存迁移任务失败：{}", entry.volume_id, err);
+                    return;
+                }
+            };
+
+            let task_id = view.task_id();
+            if let Err(err) = self.task_service.start(&task_id) {
+                log::error!("执行压缩包缓存迁移条目 {} 失败：启动压缩包缓存迁移任务 {} 失败：{}", entry.volume_id, task_id, err);
+                return;
+            }
+
+            let view = match self.task_service.watch(&task_id).await {
+                Ok(view) => view,
+                Err(err) => {
+                    log::error!("执行压缩包缓存迁移条目 {} 失败：等待压缩包缓存迁移任务 {} 结束失败：{}", entry.volume_id, task_id, err);
+                    return;
+                }
+            };
+            let status = view.status();
+            if status != TaskStatus::Succeeded {
+                log::error!("压缩包缓存迁移条目 {} 未成功，状态：{:?}", entry.volume_id, status);
+                failed_ids.push(entry.volume_id);
+                continue;
+            }
+
+            if let Err(err) = self.state.update_current_dir(entry.volume_id, entry.target_dir.clone()).await {
+                log::error!("更新卷 {} 的缓存实际目录失败：{}", entry.volume_id, err);
+                failed_ids.push(entry.volume_id);
+            }
+        }
+    }
+}
+
+impl SettingsUpdateHandler for CompressionCacheService {
+    fn apply(&self, settings: &HashMap<String, String>) -> Result<(), String> {
+        let raw_cache_dir = settings.get(KEY_CACHE_DIR);
+        let raw_threshold = settings.get(KEY_THRESHOLD);
+        let raw_capacity = settings.get(KEY_CAPACITY);
+
+        let cache_dir = raw_cache_dir.map(|raw| self.validate_cache_dir(raw)).transpose()?;
+        let threshold = raw_threshold.map(|raw| self.validate_threshold(raw)).transpose()?;
+        let capacity = raw_capacity.map(|raw| self.validate_capacity(raw)).transpose()?;
+
+        if let Some(cache_dir) = cache_dir {
+            self.update_cache_dir(cache_dir)?;
+        }
+        if let Some(threshold) = threshold {
+            self.update_threshold(threshold);
+        }
+        if let Some(capacity) = capacity {
+            self.update_capacity(capacity);
+        }
+        Ok(())
+    }
+}

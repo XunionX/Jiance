@@ -1,0 +1,90 @@
+FROM docker.io/rust:1-slim-trixie AS builder
+WORKDIR /app
+# 基础镜像取 trixie（与开发机一致）：预编译 ONNX Runtime 以静态库链入，其目标文件引用
+# glibc ≥ 2.38 的 __isoc23_strtol 与较新 libstdc++ 的内部符号 _M_replace_cold，
+# bookworm（glibc 2.36 / GCC 12）在链接期报 undefined symbol，无法完成构建。
+# 链接期另需 C++ 运行时的开发文件（-lstdc++ 需要 libstdc++.so 开发符号链接，slim 基础镜像只带运行期
+# libstdc++6）：装 g++ 取得与基础镜像同版本的 libstdc++ 开发包。镜像源替换逻辑与运行期阶段一致。
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+      [ -e "$f" ] || continue; \
+      sed -i -E 's#(https?://)deb\.debian\.org/debian#\1mirrors.cloud.tencent.com/debian#g; s#(https?://)security\.debian\.org/debian-security#\1mirrors.cloud.tencent.com/debian-security#g' "$f"; \
+    done; \
+    apt-get update \
+    && apt-get install -y --no-install-recommends g++ \
+    && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY backend/Cargo.toml ./backend/Cargo.toml
+ENV CARGO_HOME=/usr/local/cargo
+RUN mkdir -p "$CARGO_HOME" && printf '%s\n' \
+    "[source.crates-io]" \
+    "replace-with = 'ustc'" \
+    "[source.ustc]" \
+    'registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"' \
+    > "$CARGO_HOME"/config.toml
+ENV CARGO_HTTP_MULTIPLEXING=false
+# cargo fetch 需 bin 目标路径存在：先补 backend/src/main.rs 占位再解析下载依赖
+RUN mkdir -p backend/src && touch backend/src/main.rs && cargo fetch
+COPY backend/ ./backend/
+# 后端 logging 模块经 include_str! 内嵌仓库级日志配置资产（相对源文件跨目录定位）
+COPY assets/ ./assets/
+RUN cargo build --release --bin jiance
+
+FROM docker.io/node:22-trixie-slim
+WORKDIR /e2e
+# e2e 环境变量单一来源（镜像构建期写入，runner/worker 进程均继承）：
+# - JIANCE_E2E_MODE=container：直连封死硬校验开关——global-setup 未检测到即向 stderr
+#   报错并非 0 退出，封死宿主机直连（否则缩略图会落入用户 ~/.local/share/jiance/thumbnails）
+# - JIANCE_DATA_DIR：容器内隔离数据目录，global-setup 以 --data-dir 传给后端，
+#   db/jiance.db 与 thumbnails/ 均由后端从它派生；global-teardown 整目录清理
+ENV JIANCE_E2E_MODE=container
+ENV JIANCE_DATA_DIR=/tmp/jiance-e2e-data
+# 假模型清单：后端启动即加载 e2e/fixtures/models.fake.toml（下载源基址指向用例起的本地假
+# HTTP 服务器），模型下载用例走真实下载链路但不连外网；`COPY e2e/ ./` 已带入该 fixture。
+ENV JIANCE_MODEL_MANIFEST=/e2e/fixtures/models.fake.toml
+# 抑制 Node 实验特性告警（当前唯一来源是 api 用例经 node:sqlite 直读 DB）；
+# 仅抑制 ExperimentalWarning，不影响其它告警。
+ENV NODE_OPTIONS=--disable-warning=ExperimentalWarning
+# 后端业务日志落点：容器入口把后端进程 stdout/stderr 重定向到此文件，避免其 INFO 业务日志
+# 与测试输出同流污染门禁的「正常运行零额外输出」；失败诊断在用例失败时 dump 该用例窗口内全部日志。
+ENV JIANCE_BACKEND_LOG=/tmp/jiance-backend.log
+# vite preview 输出落点：容器入口把 vite 进程 stdout/stderr（启动横幅 / Vite CJS 弃用警告）
+# 重定向到此文件，正常运行时零 vite 输出；失败诊断在用例失败时 dump 该用例窗口内全部日志。
+# 文件经卷挂载在镜像层外，不写入镜像。
+ENV JIANCE_VITE_LOG=/tmp/jiance-vite.log
+# 一体化承载（容器入口承担，统一 vite）：vite preview 监听 JIANCE_PORT 托管 frontend/dist
+# 并代理 /api 到纯 API 后端（JIANCE_BACKEND_PORT）。后端已回归纯 API、不托管静态资源。
+ENV JIANCE_BACKEND_PORT=18081
+COPY e2e/package.json e2e/package-lock.json ./
+ENV PLAYWRIGHT_DOWNLOAD_HOST=https://registry.npmmirror.com/-/binary/playwright
+# npm 10 的 replace-registry-host=npmjs 会把 lockfile 中 registry.npmjs.org 的 resolved URL
+# 自动替换为下方 registry（lockfile 文件本身不改）
+ENV npm_config_registry=https://mirrors.cloud.tencent.com/npm/
+# 先经官方默认源（http 明文，无需证书）安装信任库
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+      [ -e "$f" ] || continue; \
+      sed -i -E 's#(https?://)deb\.debian\.org/debian#\1mirrors.cloud.tencent.com/debian#g; s#(https?://)security\.debian\.org/debian-security#\1mirrors.cloud.tencent.com/debian-security#g' "$f"; \
+    done; \
+    apt-get update
+RUN npm ci && (npx playwright install --with-deps chromium || npx playwright install --with-deps chromium || npx playwright install --with-deps chromium); \
+    s=$?; rm -rf /var/lib/apt/lists/*; exit $s
+COPY e2e/ ./
+# 运行期依赖说明：基础镜像取 trixie，与 builder 同代（后端二进制在 trixie 上构建，运行期需要
+# glibc ≥ 2.38 与同代 libstdc++）；内置推理管线的 ONNX Runtime 为**静态链入**（实测后端二进制的
+# NEEDED 只有 libstdc++.so.6 / libgcc_s.so.1 / libm / libc，没有 libonnxruntime*），因此运行阶段
+# 不需要额外拷贝 onnxruntime 动态库；libstdc++6 / libgcc_s 由基础镜像自带（node 自身动态依赖它们），
+# 上方显式安装只为把该依赖写明、不随基础镜像变化而丢。
+COPY --from=builder /app/target/release/jiance /target/debug/jiance
+COPY frontend/dist /frontend/dist
+# vite.config.ts 放 /e2e（node_modules 所在），config 里 import 'vite' 可解析；preview root 仍指向 /frontend 产物
+COPY frontend/vite.config.ts /e2e/vite.config.ts
+# 薄壳引用的 vite 方案配置实体（薄壳在 /e2e，相对导入 ../launcher/vite/config 解析到 /launcher/vite/config）
+COPY launcher/vite/config.ts /launcher/vite/config.ts
+# 一体化承载（统一 vite）：vite preview 托管 frontend/dist 并代理 /api 到纯 API 后端。
+# 先后台起 vite 与后端再跑测试；vite 与后端 stdout/stderr 分别重定向到 ${JIANCE_VITE_LOG} /
+# ${JIANCE_BACKEND_LOG}（均不混入测试输出，正常运行时零输出）；结束后清理子进程并透传测试退出码。
+CMD ["bash", "-c", "set -m; /e2e/node_modules/.bin/vite preview /frontend --config /e2e/vite.config.ts --host --port ${JIANCE_PORT:-18080} --strictPort > ${JIANCE_VITE_LOG:-/tmp/jiance-vite.log} 2>&1 & /target/debug/jiance --host 0.0.0.0 --port ${JIANCE_BACKEND_PORT:-18081} --data-dir ${JIANCE_DATA_DIR} > ${JIANCE_BACKEND_LOG:-/tmp/jiance-backend.log} 2>&1 & ./node_modules/.bin/playwright test --reporter=list; STATUS=$?; kill %1 %2 2>/dev/null; exit $STATUS"]

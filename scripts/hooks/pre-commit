@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+# pre-commit: 校验暂存文件均带 AGPL-3.0 SPDX 头（校验交给 addlicense -check）。
+# 不依赖 hook 进程的 CWD：文件列表以 -c core.quotePath=false 关闭中文等非 ASCII 文件名转义、
+# -z NUL 分隔（防空格/特殊字符），逐个拼 $ROOT/ 前缀成绝对路径后再传给 addlicense。
+set -u
+
+ROOT=$(git rev-parse --show-toplevel)
+ADD="$ROOT/tools/addlicense/addlicense"
+
+if [ ! -x "$ADD" ]; then
+    echo "错误: addlicense 未安装，请先运行 make init 安装" >&2
+    exit 1
+fi
+
+files=()
+while IFS= read -r -d '' f; do
+    files+=("$ROOT/$f")
+done < <(git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACM)
+if [ "${#files[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+if ! "$ADD" -check -c "Arayuz" -y "$(date +%Y)" -l "AGPL-3.0-only" -s=only "${files[@]}"; then
+    echo "" >&2
+    echo "错误: 存在缺少 AGPL-3.0 许可头的文件，已阻止提交。" >&2
+    echo "修复: 运行 make license 自动补头，或 make license-check 复核" >&2
+    exit 1
+fi
+exit 0

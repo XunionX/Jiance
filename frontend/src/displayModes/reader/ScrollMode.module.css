@@ -1,0 +1,51 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.container {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 20px;
+  height: 100%;
+  will-change: transform;
+}
+
+.cell {
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.blank {
+  visibility: hidden;
+}
+
+.center {
+  z-index: 1;
+}
+
+.side {
+  z-index: 0;
+}
+
+/* 图片由 SmartImage 内部渲染：根盒经 inline style 布置为精确盒（盒=图），由槽位（.cell）flex 居中；.img/.canvas 的 object-fit: contain 仅作组件内部兜底 */
+
+.veil {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 5, 8, 0.6);
+  pointer-events: none;
+}

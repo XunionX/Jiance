@@ -1,0 +1,86 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "jiance-backend"
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "jiance"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["multipart", "macros"] }
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = "2"
+walkdir = "2"
+natord = "1.0"
+# 卷内容指纹（services/volume/io）：内部清单的 SHA-256，作为 source_path 之外的第二种卷识别码
+sha2 = "0.10"
+# 模型下载校验：普通（非 LFS）文件的来源校验值为 git blob SHA-1（services/model_manager）
+sha1 = "0.10"
+image = "0.25"
+lru = "0.12"
+sevenz-rust = "0.6"
+# RAR 压缩包卷读取（services/volume/io 的 rar 句柄）。
+# license 事实：Apache-2.0 附加 unRAR 限制条款——禁止用于开发 RAR 压缩器；本仓仅读取
+# RAR，用途合规；发行物需携带条款要求的声明文本。
+# 加密栈：默认特性 crypto-aws-lc 会拉入 aws-lc-sys（含 C/cmake 构建），与本仓纯 Rust
+# 构建链不符，故关默认特性、改用纯 Rust 加密栈 crypto-rust。
+unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rust"] }
+tower-http = { version = "0.6", features = ["cors"] }
+# 日志门面（log 宏族：log::info! / log::warn! / log::error! / log::debug!）
+log = "0.4"
+# 日志基建：<数据目录>/config/logging.toml 纯配置文件驱动（见 src/logging.rs）。
+# config_parsing = 文件配置装载与热重载；toml_format = TOML 解析；
+# console/rolling_file appender + compound policy + size trigger + fixed_window
+# roller = 配置模板用到的组件
+log4rs = { version = "1", default-features = false, features = [
+    "config_parsing",
+    "toml_format",
+    "console_appender",
+    "rolling_file_appender",
+    "compound_policy",
+    "size_trigger",
+    "fixed_window_roller",
+] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "5"
+async-trait = "0.1"
+thiserror = "1"
+# 模型下载 HTTP 客户端（流式响应体 + rustls TLS，不依赖系统 OpenSSL）
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+# 流式响应体的 Stream 扩展（reqwest bytes_stream 的 next()）
+futures-util = "0.3"
+# 模型校验值（SHA-256）十六进制编码
+hex = "0.4"
+# 内置模型清单（assets/models.default.toml）解析（services/model_manager）
+toml = "0.7"
+# ONNX 推理运行时：自动翻译的文字检测 / 文字识别 / 翻译模型推理（services/recognition）。
+# 默认特性会拉入 native-tls（依赖系统 OpenSSL），与本仓「不依赖系统 OpenSSL」约定冲突，
+# 故关默认特性、改走 rustls；rocm 特性开放 AMD GPU 执行提供器（预编译运行时未含时运行期回落 CPU）。
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+    "std",
+    "download-binaries",
+    "tls-rustls",
+    "copy-dylibs",
+    "api-27",
+    "rocm",
+    "lax-feature-matching",
+] }
+# 翻译模型的 Qwen2 分词器（BPE + byte-level + regex 预切分）：读 `tokenizer.json` 做
+# 文本 ↔ token id 编解码（services/translation）。官方 HF tokenizers 的 Rust 实现，与 ort 无耦合。
+# 关默认特性避开进度条（indicatif/termios）；`onig` 是 tokenizer.json 内 regex 预切分所需的
+# 正则后端（默认后端，Qwen2 预切分依赖 regex 模式）。
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+# 测试替身：为识别 / 翻译的引擎与执行提供器、卷 IO 句柄等 trait 自动生成 mock
+# （services/recognition、services/translation、services/volume/io）
+mockall = "0.13"

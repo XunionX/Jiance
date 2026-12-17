@@ -1,0 +1,8 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // 启动 executor sub-agent 前必须由用户在客户端确认（Allow once）。
+  // 注意：不要选 "Allow always"，否则会写入项目级持久批准，本门禁永久失效。
+  "permissions": [
+    { "action": "subagent", "resource": "executor", "effect": "allow" }
+  ]
+}

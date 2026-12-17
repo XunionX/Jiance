@@ -1,0 +1,116 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * 设置页分区结构：行式 + 分隔线分区。
+ * 几何规格：
+ * - 分区之间 20px；分区标题行（14px/600）下 1px 分隔线（标题与线间距 8px、线与内容间距 10px），无卡片；
+ * - 书库目录：标题行右端「+」按钮承担添加书库目录入口，路径行维持整行形态；
+ * - 对齐分两层：盒子层（+ 蓝盒 / ✕ 透明盒 / 控件盒）右缘贴盒缘线 L；墨迹层（+ 十字 / ✕）右缘 = L − var(--row-right-inset)。
+ */
+
+.content {
+  /* 墨迹层统一内缩深度；与 SettingsForm.module.css 同值（variables.css 不可动，各自在模块根声明） */
+  --row-right-inset: 8px;
+
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* 分区标题行：标题居左、右端可挂动作（书库目录「+」）；标题与分隔线间距 8px，线与内容间距 10px */
+.secHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.secTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* 书库目录路径行：与设置字段行同一行式规格（整行形态——路径左对齐省略号、✕ 右端） */
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+  border-radius: var(--border-radius-sm);
+  padding: 0 8px;
+  margin: 0 -8px;
+}
+
+.row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.rootPath {
+  flex: 1;
+  font-size: 13px;
+  color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ✕ 删除按钮：20×20 透明小方盒，盒右缘贴盒缘线 L（盒子层）；
+   内部 SVG（端点 0.75~9.25 + 圆头 0.75 → 墨迹充满 viewBox，图像右缘 = 墨迹右缘）flex-end + 右内缩
+   → 墨迹右缘 = L−8px（墨迹层）；stroke 走 currentColor，hover 过渡变红 */
+.removeBtn {
+  composes: btnGhost from global;
+  width: 20px;
+  height: 20px;
+  padding: 0 var(--row-right-inset) 0 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  transition: color 0.15s;
+}
+
+.removeBtn svg {
+  display: block;
+  width: 10px;
+  height: 10px;
+}
+
+/* 双类写法抬高特异性（0,3,0），确保 hover 红色稳定生效——global 的 .btnGhost:hover 同为变色规则，注入序在其后时会覆盖单类写法 */
+.removeBtn.removeBtn:hover {
+  color: #e2574c;
+}
+
+.emptyHint {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  padding: 4px 0;
+}
+
+/* 「+」添加书库目录：accent 实心（组合仓库 btnAccent），白十字 SVG 左右对称内边距（4px 8px）水平居中
+   → 十字墨迹右缘 = 盒右缘 − 8px = L−8px（墨迹层） */
+.addRootBtn {
+  composes: btnAccent from global;
+  padding: 4px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.addRootBtn svg {
+  display: block;
+  width: 10px;
+  height: 10px;
+}

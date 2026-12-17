@@ -1,0 +1,131 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+# 简册自动翻译模型清单（程序自带默认配置）。
+#
+# 本文件由后端编译期内嵌（backend/src/services/model_manager/manifest.rs），启动时解析装载；
+# 只读，不落数据目录、不随数据目录变更。清单封死：模型集合、固定子目录、固定文件
+# 集合、每个模型的来源仓库与来源修订、官方哈希与下载源基址全部在此声明。
+#
+# 官方哈希（与下载源无关，不随来源浮动）：
+# - LFS 文件（大权重）→ 内容 SHA-256，checksum_kind = "sha256"
+# - 非 LFS 文件 → git blob SHA-1（SHA1("blob <长度>\0" + 内容)），checksum_kind = "git_blob_sha1"
+# 下载后一律按本文件的官方哈希校验，不管文件从哪个下载源取得——镜像与官方内容
+# 一致才通过。
+#
+# 下载源基址（可切换）：官方 https://huggingface.co 或镜像 https://hf-mirror.com。
+# 切换只改本字段，校验仍用上面的官方哈希。
+# 来源仓库与来源修订（版本指定）：每个模型用 repo / revision 指定上游仓库版本（分支 / tag / 提交标识），
+# 下载地址为 <基址>/<repo>/resolve/<revision>/<repo_path>。
+source_base = "https://hf-mirror.com"
+
+[[models]]
+name = "comic-text-detector"
+purpose = "detection"
+dir = "comic-text-detector"
+repo = "mayocream/comic-text-detector-onnx"
+revision = "a5d67ec772adef819ef5b0e7aa701fcf4c8bf74a"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "comic-text-detector.onnx"
+checksum_kind = "sha256"
+checksum = "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f"
+size = 94669756
+
+[[models]]
+name = "pp-ocrv6-manga-det"
+purpose = "detection"
+dir = "pp-ocrv6-manga-det"
+repo = "Kellenok/PP-OCRv6_manga"
+revision = "v0.3"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "det/manga_det.onnx"
+checksum_kind = "sha256"
+checksum = "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172"
+size = 1816958
+
+[[models]]
+name = "pp-ocrv6-manga-rec"
+purpose = "recognition"
+dir = "pp-ocrv6-manga-rec"
+repo = "Kellenok/PP-OCRv6_manga"
+revision = "v0.3"
+
+[[models.files]]
+file_name = "model.onnx"
+repo_path = "rec/manga_rec.onnx"
+checksum_kind = "sha256"
+checksum = "5288bd221a9a047c6b7d1ff56bb98de8c875fb613df98ebe8754946448bda540"
+size = 21334702
+
+[[models.files]]
+file_name = "dict.txt"
+repo_path = "ppocrv6_dict.txt"
+checksum_kind = "git_blob_sha1"
+checksum = "0cd1f531850cb5e09078155177fba65feb92fb4d"
+size = 76327
+
+[[models]]
+name = "nanosakura"
+purpose = "translation"
+dir = "nanosakura"
+repo = "telecomadm1145/NanoSakura-0.3B-Onnx"
+revision = "a46f2ed2dd1b8a601f0d8f5cb381804e745fae72"
+
+[[models.files]]
+file_name = "config.json"
+repo_path = "fp32/config.json"
+checksum_kind = "git_blob_sha1"
+checksum = "a724b4a48d6421dba2758f9da4d6660a24cd4eaa"
+size = 285
+
+[[models.files]]
+file_name = "tokenizer.json"
+repo_path = "tokenizer.json"
+checksum_kind = "git_blob_sha1"
+checksum = "b2f37442c47fa9cfb5495647d07e0df841d93669"
+size = 5501007
+
+[[models.files]]
+file_name = "encoder.onnx"
+repo_path = "fp32/encoder.onnx"
+checksum_kind = "sha256"
+checksum = "428f8ac1cf5d7f44f4f46f4f8d3baed9fe6fbb1e10bfc2d2dbeb29e4c4648846"
+size = 2052151
+
+[[models.files]]
+file_name = "encoder.onnx.data"
+repo_path = "fp32/encoder.onnx.data"
+checksum_kind = "sha256"
+checksum = "b1b08e06c063dd969cfd4d65d964b2966c3a63fbbae956728f03bfdc4d7b6ab6"
+size = 654442496
+
+[[models.files]]
+file_name = "cross_kv.onnx"
+repo_path = "fp32/cross_kv.onnx"
+checksum_kind = "sha256"
+checksum = "1918c088ac3ff9dbb6e0e6f546f05a3a6df241cd2db82919a6ff5e3589f941c5"
+size = 96280
+
+[[models.files]]
+file_name = "cross_kv.onnx.data"
+repo_path = "fp32/cross_kv.onnx.data"
+checksum_kind = "sha256"
+checksum = "8133072e0968dfcbb7d1a053f8d235a0cb9a54f5797b9566984db35df14ac89b"
+size = 56623104
+
+[[models.files]]
+file_name = "decoder_step.onnx"
+repo_path = "fp32/decoder_step.onnx"
+checksum_kind = "sha256"
+checksum = "4c3dce9a2c9e17f85c1f839c0dd9798a13e214cd5936111b54f02d2372f33138"
+size = 829510
+
+[[models.files]]
+file_name = "decoder_step.onnx.data"
+repo_path = "fp32/decoder_step.onnx.data"
+checksum_kind = "sha256"
+checksum = "27dd23be9debff76aa0e3bdd97a6d3e756ab65e4c02efd6df60bda81fcf2f109"
+size = 439418880
