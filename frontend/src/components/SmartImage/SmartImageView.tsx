@@ -336,23 +336,23 @@ export const SmartImageView = forwardRef<SmartImageHandle, SmartImageProps>(func
   }, [image, kind, reportLoadEvent]);
 
   // 外部图层的像素坐标宿主：宽高 = 图片自然尺寸、原点左上，再按「显示尺寸 / 自然尺寸」整体缩放
-  // ——提供方按原图像素坐标绘制即可。显示尺寸由视图自己量根节点（ResizeObserver），不要求
-  // 调用方换算；自然尺寸（size prop）与显示尺寸都就绪时才有比例，否则外部图层不呈现
+  // ——提供方按原图像素坐标绘制即可。显示尺寸取根节点布局尺寸（ResizeObserver 回调的
+  // contentRect），不要求调用方换算；不使用 getBoundingClientRect()——其返回值包含祖先
+  // transform，布局过渡动画期间会读到动画中间值，导致缩放比例错位。自然尺寸（size prop）与
+  // 显示尺寸都就绪时才有比例，否则外部图层不呈现
   const [displaySize, setDisplaySize] = useState<ImageSize | null>(null);
   useEffect(() => {
     const element = rootRef.current;
     if (element === null) return;
-    const measure = () => {
-      const rect = element.getBoundingClientRect();
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry === undefined) return;
+      const { width, height } = entry.contentRect;
       setDisplaySize((prev) =>
-        prev && prev.width === rect.width && prev.height === rect.height
-          ? prev
-          : { width: rect.width, height: rect.height },
+        prev && prev.width === width && prev.height === height ? prev : { width, height },
       );
-    };
-    const observer = new ResizeObserver(measure);
+    });
     observer.observe(element);
-    measure();
     return () => observer.disconnect();
   }, []);
 

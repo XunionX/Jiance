@@ -515,6 +515,159 @@ test.describe('译文图层', () => {
     expect(geometry.every((item) => item.visible)).toBe(true);
     expect(geometry.every((item) => !item.overflow)).toBe(true);
   });
+
+  /**
+   * 正常 - 横向连页换屏前后译文覆盖层宿主应该与图片显示盒对齐
+   * 场景：多页卷横向连页（scroll），打开译文图层后初始进入 → ArrowRight → ArrowRight →
+   *       ArrowLeft 换屏，每次过渡稳定后采样每个像素宿主
+   * 预期：宿主与所属图片显示盒视觉矩形重合（x / y / 宽 / 高 ±1px）；宿主缩放比例 =
+   *       显示盒尺寸 / 自然尺寸（相对误差 ≤ 0.001），宽高 = 自然尺寸
+   * 覆盖：docs/图片显示.md §3「坐标」（外部图层随图片整体缩放、比例由图片统一提供）；
+   *       docs/自动翻译.md §3.1 不变量 I4（单元坐标以原图像素计、随图片缩放）
+   */
+  test('正常 - 横向连页换屏前后译文覆盖层宿主应该与图片显示盒对齐', async ({ page, request }) => {
+    await stubRecognition(page, '原文A');
+    await stubTranslationByPrefix(page, '译:');
+
+    const PAGE_COUNT = 3;
+    // 私有根造 3 页卷：初始进度确定为第 1 页、窗口下三页均挂载，且不触碰共享卷数据
+    const root = await createPrivateRoot(request, 'priv-translate__scroll-align');
+    try {
+      root.addFolderVolume('scroll-align', { pages: PAGE_COUNT });
+      await root.sync();
+      const vol = await root.resolveVolume('scroll-align');
+      await openVolumeInReader(page, vol.id, vol.display_title);
+
+      const displaySelect = page.locator('select').first();
+      await expect(displaySelect).toBeVisible({ timeout: 3000 });
+      await displaySelect.selectOption('scroll');
+      await expect(page.locator('[data-testid="smart-image"][data-load-state="ready"]')).toHaveCount(PAGE_COUNT, {
+        timeout: 10000,
+      });
+
+      /** 等横向连页槽位的布局过渡结束（槽位 transform 归位） */
+      async function waitScrollSettled() {
+        await page.waitForTimeout(300);
+        await expect
+          .poll(
+            () =>
+              page
+                .locator('[data-testid="scroll-center-cell"], [data-testid="scroll-side-cell"]')
+                .evaluateAll((elements) =>
+                  elements.length > 0 &&
+                  elements.every((element) => {
+                    const transform = getComputedStyle(element).transform;
+                    return transform === 'none' || transform === 'matrix(1, 0, 0, 1, 0, 0)';
+                  }),
+                ),
+            { timeout: 5000 },
+          )
+          .toBe(true);
+      }
+
+      /** 等译文图层像素宿主数量到达预期，且每个宿主内的译文图层都落在就绪阶段 */
+      async function waitHostsReady(expectedHostCount: number) {
+        await expect
+          .poll(
+            async () => {
+              const hosts = page.locator('[data-testid="smart-image-layer-host"]');
+              const hostCount = await hosts.count();
+              if (hostCount !== expectedHostCount) return false;
+              const phases = await page
+                .locator('[data-testid="smart-image-layer-host"] [data-testid="translation-layer"]')
+                .evaluateAll((elements) => elements.map((element) => element.getAttribute('data-phase')));
+              return phases.length === hostCount && phases.every((phase) => phase === 'READY');
+            },
+            { timeout: 10000 },
+          )
+          .toBe(true);
+      }
+
+      /** 断言每个译文图层宿主与所属图片显示盒对齐，且缩放比例与自然尺寸口径一致 */
+      async function expectHostsAligned() {
+        const geometries = await page.locator('[data-testid="smart-image-layer-host"]').evaluateAll((elements) =>
+          elements.map((element) => {
+            const host = element as HTMLElement;
+            const rootElement = host.closest('[data-testid="smart-image"]') as HTMLElement | null;
+            const image = rootElement?.querySelector('img') as HTMLImageElement | null;
+            const hostRect = host.getBoundingClientRect();
+            const rootRect = rootElement?.getBoundingClientRect() ?? null;
+            let scale: { x: number; y: number } | null = null;
+            const inlineMatch = /^scale\(([^,]+),\s*([^)]+)\)$/.exec(host.style.transform);
+            if (inlineMatch) {
+              scale = { x: Number.parseFloat(inlineMatch[1]!), y: Number.parseFloat(inlineMatch[2]!) };
+            } else {
+              const matrixMatch = /^matrix\(([^)]+)\)$/.exec(getComputedStyle(host).transform);
+              if (matrixMatch) {
+                const parts = matrixMatch[1]!.split(',').map((part) => Number.parseFloat(part.trim()));
+                scale = { x: parts[0]!, y: parts[3]! };
+              }
+            }
+            return {
+              natural: { width: image?.naturalWidth ?? 0, height: image?.naturalHeight ?? 0 },
+              hostStyle: {
+                width: Number.parseFloat(host.style.width),
+                height: Number.parseFloat(host.style.height),
+              },
+              scale,
+              hostRect: { x: hostRect.x, y: hostRect.y, width: hostRect.width, height: hostRect.height },
+              rootRect:
+                rootRect === null
+                  ? null
+                  : { x: rootRect.x, y: rootRect.y, width: rootRect.width, height: rootRect.height },
+            };
+          }),
+        );
+        expect(geometries.length).toBeGreaterThan(0);
+        for (const geometry of geometries) {
+          expect(geometry.natural.width).toBeGreaterThan(0);
+          expect(geometry.natural.height).toBeGreaterThan(0);
+          expect(geometry.hostStyle).toEqual(geometry.natural);
+          expect(geometry.rootRect).not.toBeNull();
+          expect(geometry.scale).not.toBeNull();
+          const rootRect = geometry.rootRect!;
+          expect(Math.abs(geometry.hostRect.x - rootRect.x)).toBeLessThanOrEqual(1);
+          expect(Math.abs(geometry.hostRect.y - rootRect.y)).toBeLessThanOrEqual(1);
+          expect(Math.abs(geometry.hostRect.width - rootRect.width)).toBeLessThanOrEqual(1);
+          expect(Math.abs(geometry.hostRect.height - rootRect.height)).toBeLessThanOrEqual(1);
+          const expectedScaleX = rootRect.width / geometry.natural.width;
+          const expectedScaleY = rootRect.height / geometry.natural.height;
+          expect(Math.abs(geometry.scale!.x - expectedScaleX) / expectedScaleX).toBeLessThanOrEqual(0.001);
+          expect(Math.abs(geometry.scale!.y - expectedScaleY) / expectedScaleY).toBeLessThanOrEqual(0.001);
+        }
+      }
+
+      // 初始进入横向连页（中心页 = 第 1 页）：只有中心页同步了译文图层
+      await waitScrollSettled();
+      await page.locator('[data-testid="translate-toggle"]').click();
+      await waitHostsReady(1);
+      await waitScrollSettled();
+      await expectHostsAligned();
+
+      // ArrowRight：原中心页变侧槽、原侧槽变中心页（第 1 页 → 第 2 页）
+      await page.keyboard.press('ArrowRight');
+      await expect(page.locator('[data-testid="pager-label"]')).toHaveText(`2 / ${PAGE_COUNT}`, { timeout: 5000 });
+      await waitHostsReady(2);
+      await waitScrollSettled();
+      await expectHostsAligned();
+
+      // 再次 ArrowRight：第 2 页 → 第 3 页
+      await page.keyboard.press('ArrowRight');
+      await expect(page.locator('[data-testid="pager-label"]')).toHaveText(`3 / ${PAGE_COUNT}`, { timeout: 5000 });
+      await waitHostsReady(3);
+      await waitScrollSettled();
+      await expectHostsAligned();
+
+      // ArrowLeft 反向换屏：第 3 页 → 第 2 页
+      await page.keyboard.press('ArrowLeft');
+      await expect(page.locator('[data-testid="pager-label"]')).toHaveText(`2 / ${PAGE_COUNT}`, { timeout: 5000 });
+      await waitHostsReady(3);
+      await waitScrollSettled();
+      await expectHostsAligned();
+    } finally {
+      await cleanupPrivateRoot(request, root);
+    }
+  });
 });
 
 /** 解析 JPEG 尺寸（扫 SOF 段）；非 JPEG 或未找到 SOF 即抛错。 */
