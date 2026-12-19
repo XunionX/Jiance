@@ -1,0 +1,188 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# 发版全量构建：推送 v* 标签（或手动触发）时跑全量验证（静态检查 + 容器化 E2E）
+# 与全量产物（主程序 Linux/Windows 包 + Mihon 扩展 APK），tag 时挂到 GitHub Release。
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: 全量静态检查（make lint）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Makefile 顶部是 `include .env`，而 .env 被 .gitignore 排除；不补空文件 make 会直接报错。
+      - name: 补齐 .env
+        run: touch .env
+
+      # ort 把 ONNX Runtime 以静态库链入，链接期需要 C++ 标准库开发文件（g++）。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: 安装 addlicense
+        run: bash scripts/install-addlicense.sh
+
+      - name: make lint
+        run: make lint
+
+  e2e:
+    name: 全量容器化 E2E（make test）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 补齐 .env
+        run: touch .env
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: make test
+        run: make test
+
+  package:
+    name: 全量打包（主程序 + Mihon）
+    needs: [lint, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 补齐 .env
+        run: touch .env
+
+      # zip 用于 Windows 产物归档；clang / lld / llvm 是 cargo-xwin 交叉编译 MSVC 目标所需。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ zip clang lld llvm
+          # 桌面壳（tauri）在 MSVC 目标下嵌入资源需要 llvm-rc；Ubuntu 的 llvm 包只带版本化文件名。
+          if ! command -v llvm-rc >/dev/null 2>&1; then
+            LLVM_RC="$(command -v llvm-rc-18 || command -v llvm-rc-19 || true)"
+            if [ -n "$LLVM_RC" ]; then
+              sudo ln -sf "$LLVM_RC" /usr/local/bin/llvm-rc
+            fi
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          targets: x86_64-unknown-linux-gnu,x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-xwin
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: make package
+        run: make package
+
+      # Mihon 构建脚本不会自动拉取镜像；Gradle/Android 缓存落 .agent-workspace/mihon-build。
+      - name: 拉取 Mihon 构建镜像
+        run: docker pull docker.io/beevelop/android:v2026.03.1
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .agent-workspace/mihon-build/gradle
+            .agent-workspace/mihon-build/android
+            .agent-workspace/mihon-build/sdk-licenses
+          key: mihon-${{ runner.os }}-${{ hashFiles('clients/mihon/gradle/**', 'clients/mihon/build.gradle.kts', 'clients/mihon/settings.gradle.kts', 'clients/mihon/gradle.properties') }}
+
+      - name: make package mihon
+        run: make package mihon
+
+      - name: 上传打包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jiance-release
+          path: |
+            release/jiance-*
+            release/mihon/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: 发布 GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: jiance-release
+          path: release
+
+      - name: 上传产物到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/jiance-* release/mihon/*.apk --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/jiance-* release/mihon/*.apk --generate-notes
+          fi

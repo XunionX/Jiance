@@ -1,0 +1,144 @@
+# Copyright 2026 Arayuz
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# 合并前门禁：PR / merge queue / 手动触发。
+# 主干不允许直接 push，构建与 E2E 统一在合并前执行；E2E 需要容器化构建，耗时较长但为合并前必过项。
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: 静态检查（make lint）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Makefile 顶部是 `include .env`，而 .env 被 .gitignore 排除；CI 不补空文件会直接
+      # 报 "No rule to make target '.env'"。
+      - name: 补齐 .env
+        run: touch .env
+
+      # ort 把 ONNX Runtime 以静态库链入，链接期需要 C++ 标准库开发文件（g++）。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      # license-check 依赖仓库内 tools/addlicense/（gitignored，由脚本按平台下载并校验 sha256）。
+      - name: 安装 addlicense
+        run: bash scripts/install-addlicense.sh
+
+      - name: make lint
+        run: make lint
+
+  build:
+    name: 构建（make build）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 补齐 .env
+        run: touch .env
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: make build
+        run: make build
+
+      - name: 上传后端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jiance-backend-linux
+          path: target/release/jiance
+          if-no-files-found: error
+
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jiance-frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+
+  e2e:
+    name: 容器化 E2E（make test）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 补齐 .env
+        run: touch .env
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: make test
+        run: make test
