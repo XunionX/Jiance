@@ -37,18 +37,84 @@
 | 桌面 | Tauri 2（Windows 单 exe，见 `launcher/tauri/`） |
 | E2E | Playwright（容器化，见 `e2e/`） |
 
-## 开发与构建
+## 上手指南（构建）
 
-- 本地开发：`make dev`（后端 18081 + 前端 5173）
-- Agent 开发：`make agent-dev`（ws 内 28081+ / 6174+）
-- 类型检查：`pnpm --dir frontend typecheck`
-- 构建：`make build`
-- 打包：`make package`（前端、后端与 Windows 桌面壳）
-- Mihon 扩展：`make package mihon`（仅构建 Mihon，不会编译主程序；debug APK 输出到 `release/mihon/`，详见 `clients/mihon/README.md`）
-- 容器化 E2E：`make test`
+### 1. 环境准备
+
+| 依赖 | 用途 | 获取方式 |
+|---|---|---|
+| Rust 工具链（`cargo`） | 后端编译 | `make init` 自动安装 |
+| Node.js LTS + `pnpm` | 前端编译与打包 | `make init` 自动安装 |
+| `make`、C 编译器（`cc`） | 构建脚本与原生依赖 | `make init` 自动安装 `build-essential` |
+| `g++` | 链接 ONNX Runtime 预编译静态库 | 手动安装（Debian/Ubuntu：`apt-get install g++`） |
+| Docker 或 Podman | 容器化运行 / E2E / Mihon 扩展构建 | `make init` 在无 Docker 时自动把 podman-static 安装到用户目录，并将 `docker` 软链到 podman |
+| `zip`、`cargo-xwin`、Rust 目标平台 | 跨平台打包 | 见下文「构建与打包」 |
+
+后端内置的 ONNX Runtime 以静态库链入，构建环境需要 glibc ≥ 2.38（如 Debian trixie 或更新）及同代 C++ 标准库开发文件。
+
+首次初始化：
+
+```sh
+make init
+```
+
+该命令检查并安装缺失组件，安装前端依赖与 Playwright Chromium，安装 `addlicense`，设置 git hooks（`core.hooksPath = scripts/hooks`），并确保容器运行时可用。构建配置默认使用国内镜像，见[依赖镜像](#依赖镜像)。
+
+### 2. 本地开发
+
+```sh
+make dev
+```
+
+同时启动后端（`http://127.0.0.1:18081`）与前端 Vite dev server（`http://127.0.0.1:5173`），浏览器访问 `http://127.0.0.1:5173`。开发数据落在 `~/.local/share/jiance-dev`，与正式运行环境隔离。前后端也可分开启动：`make dev-backend`、`make dev-frontend`。
+
+独立类型检查：`pnpm --dir frontend typecheck`。
+
+### 3. 构建与打包
+
+```sh
+make build
+```
+
+- 后端：`cd backend && cargo build --release`，产物为 `target/release/jiance`
+- 前端：`cd frontend && pnpm build`（先执行 `tsc --noEmit`），产物为 `frontend/dist`
+
+完整发布包：
+
+```sh
+make package
+```
+
+产物输出到 `release/`：前端压缩包、Linux 与 Windows 后端归档、Windows 桌面壳单 exe（`简册.exe`）。跨平台打包额外依赖：
+
+```sh
+apt-get install zip
+cargo install cargo-xwin
+rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-msvc
+```
+
+Mihon 扩展单独构建（不编译主程序）：
+
+```sh
+docker pull docker.io/beevelop/android:v2026.03.1
+make package mihon
+```
+
+产物为 `release/mihon/jiance-mihon-<插件版本>-debug.apk`，详见 `clients/mihon/README.md`。
+
+### 4. 容器化运行与测试
+
+- 配置漫画库根目录：在仓库根 `.env` 中设置 `COMIC_ROOT=/path/to/comics`（模板见 `.env.example`）
+- 启动：`make run`（构建镜像并启动容器 `localhost/jiance`，默认访问 `http://localhost:8080`，端口可用 `.env` 中的 `JIANCE_PORT` 覆盖）
+- 停止：`make stop`
+- 容器化 E2E：`make test`（先构建前端，再构建并运行 `jiance-e2e` 镜像中的全部用例）
+
+### 5. 质量检查与清理
+
+- 静态检查：`make lint`（后端 `cargo clippy -- -D warnings`、前端 ESLint 与 `tsc --noEmit`、`license-check`）
 - 清理：`make clean`
 
-更多细节见 `AGENTS.md` 与 `docs/README.md`。
+Agent 开发相关命令（`make agent-dev` 等）仅在工作区内运行，见 `AGENTS.md`。更多细节见 `AGENTS.md` 与 `docs/README.md`。
 
 ## 依赖镜像
 
