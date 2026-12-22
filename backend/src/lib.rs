@@ -1,6 +1,13 @@
 // Copyright 2026 Arayuz
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! 后端 crate 根：模块声明、应用状态聚合与提取器桥接。
+//!
+//! 能力：
+//! - 声明后端各层模块
+//! - 聚合数据库连接池与各服务实例为 `AppState`
+//! - 通过 `FromRef` 向 handler 提供各服务提取
+
 pub mod bootstrap;
 pub mod config;
 pub mod db;

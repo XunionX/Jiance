@@ -12,7 +12,7 @@
 ## 目录
 
 - `vite/`：vite 方案实体（配置工厂 + 方案说明）。详见 [vite/README.md](vite/README.md)。
-- `tauri/`：tauri 方案实体（Windows 单 exe 壳）。模块说明见 `tauri/src/` 各文件头部 `//!` 注释。
+- `tauri/`：tauri 方案实体（Windows 单 exe 壳）。模块说明见 `tauri/src/` 源码模块注释。
 
 ## 约定
 

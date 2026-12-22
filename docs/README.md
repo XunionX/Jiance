@@ -22,7 +22,7 @@
 | [任务系统.md](任务系统.md) | 通用任务调度、状态、进度、错误、停止与查询 |
 | [大型压缩包图片缓存.md](大型压缩包图片缓存.md) | 大型单卷压缩包的按需图片缓存、解压任务接入、目录、容量与 LRU |
 | [Mihon客户端.md](Mihon客户端.md) | 独立 Mihon Source 扩展：局域网连接后端、卷到漫画 / 整卷章节 / 页面的映射、浏览搜索与最近更新、封面、逐页阅读和章节下载、Mihon 本地书库与阅读状态、显式失败边界 |
-| 模块职责总览 | 后端各模块说明见 backend/src/ 各文件头部 `//!` 注释；前端见 frontend/src/ 对应 store/组件文件头部注释；桌面壳见 launcher/tauri/src/ 各文件头部 `//!` 注释；Mihon 客户端设计见 [Mihon客户端.md](Mihon客户端.md)；HTTP 端点与关键陷阱见 AGENTS.md 与 backend/src/handlers/ 注释 |
+| 模块职责总览 | 后端各模块说明见 backend/src/ 源码模块注释；前端见 frontend/src/ 对应 store/组件注释；桌面壳见 launcher/tauri/src/ 源码模块注释；Mihon 客户端设计见 [Mihon客户端.md](Mihon客户端.md)；HTTP 端点与关键陷阱见 AGENTS.md 与 backend/src/handlers/ 注释 |
 
 ### 设计文档 ↔ e2e 用例对应
 
