@@ -185,10 +185,22 @@ impl SettingsService {
         let mut successful_changes = HashMap::new();
         let mut apply_failures = Vec::new();
         for module in pending {
-            if let Err(err) = module.update.apply(&module.candidate) {
-                log::error!("设置应用失败（模块 {}）：{}", module.name, err);
-                apply_failures.push(format!("模块 {}：{}", module.name, err));
-                continue;
+            // 模块应用可能做同步文件系统 / 同步数据库操作，移入阻塞线程池执行
+            let update = module.update;
+            let candidate = module.candidate;
+            let applied = tokio::task::spawn_blocking(move || update.apply(&candidate)).await;
+            match applied {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    log::error!("设置应用失败（模块 {}）：{}", module.name, err);
+                    apply_failures.push(format!("模块 {}：{}", module.name, err));
+                    continue;
+                }
+                Err(join_err) => {
+                    log::error!("设置应用任务异常（模块 {}）：{}", module.name, join_err);
+                    apply_failures.push(format!("模块 {}：模块应用任务执行失败：{}", module.name, join_err));
+                    continue;
+                }
             }
             for (key, value) in module.changes {
                 successful_changes.insert(format!("{}.{}", module.name, key), value);

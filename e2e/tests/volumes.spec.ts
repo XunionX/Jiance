@@ -32,11 +32,19 @@ import {
   BASE_URL,
   DATA_DIR,
   SHARED_ORDER,
+  scaleMs,
   type APIRequestContext,
   type Page,
+  type PrivateRoot,
   type VolumeDbRow,
 } from '../fixtures';
-import { buildBrokenImageZip, buildEmptyZip, buildPng, buildStoredZip } from '../fixtures/data/builders';
+import {
+  buildBrokenImageZip,
+  buildEmptyZip,
+  buildNoisePng,
+  buildPng,
+  buildStoredZip,
+} from '../fixtures/data/builders';
 import * as fs from 'fs';
 import { join } from 'path';
 
@@ -2105,6 +2113,385 @@ test.describe('Failed Volumes Dialog', () => {
       for (const id of previouslyFailed) {
         await request.get(`${BASE_URL}/api/volumes/${id}/pages/0`);
       }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 卷服务行为：读页并行（同卷多页并行读取、不同卷互不影响、阻塞操作不占异步线程）
+// ---------------------------------------------------------------------------
+
+test.describe('Volume Page Read Scheduling', () => {
+  test.afterAll(async ({ request }) => {
+    await cleanupAllPrivateRoots(request);
+    await assertNoStrayRoots(request);
+  });
+
+  /** 多页噪声 PNG ZIP 条目：页名按 natord 序编号，每页为高熵噪声图（读页成本可感知）。 */
+  function buildPageBurstEntries(
+    prefix: string,
+    count: number,
+  ): Array<{ name: string; data: Buffer }> {
+    return Array.from({ length: count }, (_, i) => ({
+      name: `${prefix}__${String(i).padStart(3, '0')}.png`,
+      data: buildNoisePng(800, 800, i + 1),
+    }));
+  }
+
+  /**
+   * 正常 - 同卷并行读页期间普通 API 与另一卷读页应该及时返回且全部页读取成功
+   * 场景：私有根造多页 ZIP 卷（高熵 PNG 页）与另一单页卷；对多页卷并行发起全部页的读页请求，
+   *       同一时刻请求普通 API（POST /api/volumes）与另一卷的单页
+   * 预期：普通 API 200、另一卷单页 200 且在性能基线缩放的限定时间内完成；多页卷的全部页请求
+   *       均 200 且字节与原条目一致
+   * 覆盖：docs/卷管理.md「页取用」的读页调度——同卷多页并行读取、不同卷互不影响、读页阻塞
+   *       操作在阻塞线程池执行（并行页请求期间普通 API 与另一卷不被阻塞）
+   */
+  test('正常 - 同卷并行读页期间普通 API 与另一卷读页应该及时返回且全部页读取成功', async ({
+    request,
+    perfBaseline,
+  }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__page-read-burst');
+    try {
+      const entries = buildPageBurstEntries(priv.name, 12);
+      priv.addZipVolume('burst', { entries });
+      priv.addZipVolume('other');
+      expect(await priv.sync()).toBe(2);
+      const burst = await priv.resolveVolume('burst');
+      const other = await priv.resolveVolume('other');
+
+      const started = Date.now();
+      const pageReads = entries.map((_, i) =>
+        request.get(`${BASE_URL}/api/volumes/${burst.id}/pages/${i}`),
+      );
+      const apiProbe = request.post(`${BASE_URL}/api/volumes`, { data: {} });
+      const otherProbe = request.get(`${BASE_URL}/api/volumes/${other.id}/pages/0`);
+
+      const [apiRes, otherRes] = await Promise.all([apiProbe, otherProbe]);
+      const probeMs = Date.now() - started;
+      const limitMs = scaleMs(2000, perfBaseline);
+      expect(apiRes.ok(), '并行读页期间普通 API 应成功').toBeTruthy();
+      expect(otherRes.status(), '并行读页期间另一卷读页应成功').toBe(200);
+      expect(
+        probeMs,
+        `并行读页期间普通 API 与另一卷读页应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+      ).toBeLessThan(limitMs);
+
+      const responses = await Promise.all(pageReads);
+      for (let i = 0; i < entries.length; i++) {
+        const res = responses[i]!;
+        expect(res.status(), `页 ${i} 应返回 200`).toBe(200);
+        expect(
+          Buffer.compare(await res.body(), entries[i]!.data),
+          `页 ${i} 字节应与原条目一致`,
+        ).toBe(0);
+      }
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+
+  /**
+   * 异常 - 同卷并行读页含越界页时应该仅越界页返回 400 且卷不落失败位
+   * 场景：私有根造 4 页 ZIP 卷；并行请求全部合法页与越界页（页号 99）
+   * 预期：合法页均 200 且字节一致；越界页 400 且正文为统一错误 JSON；卷失败位保持为 0
+   * 覆盖：docs/卷管理.md「页取用」与「打开与缓存口径」——页号越界属参数错误、原样透传不落位；
+   *       并行读页互不影响，单条参数错误不影响其余页读取
+   */
+  test('异常 - 同卷并行读页含越界页时应该仅越界页返回 400 且卷不落失败位', async ({ request }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__page-read-out-of-range');
+    try {
+      const entries = buildPageBurstEntries(priv.name, 4);
+      priv.addZipVolume('pages', { entries });
+      expect(await priv.sync()).toBe(1);
+      const vol = await priv.resolveVolume('pages');
+
+      const responses = await Promise.all([
+        ...entries.map((_, i) =>
+          request.get(`${BASE_URL}/api/volumes/${vol.id}/pages/${i}`),
+        ),
+        request.get(`${BASE_URL}/api/volumes/${vol.id}/pages/99`),
+      ]);
+
+      for (let i = 0; i < entries.length; i++) {
+        const res = responses[i]!;
+        expect(res.status(), `页 ${i} 应返回 200`).toBe(200);
+        expect(
+          Buffer.compare(await res.body(), entries[i]!.data),
+          `页 ${i} 字节应与原条目一致`,
+        ).toBe(0);
+      }
+      const outOfRange = responses[entries.length]!;
+      expect(outOfRange.status(), '越界页应返回 400').toBe(400);
+      const body = (await outOfRange.json()) as { error?: string };
+      expect(typeof body.error, '越界响应应为统一错误 JSON').toBe('string');
+
+      const row = dbVolumeRowOf(priv.rootId, vol.id);
+      expect(row.failureMask, '越界页属参数错误、不落失败位').toBe(0);
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 卷服务行为：阻塞点隔离（缩略图按需生成、重新索引首图验证、重置清空缩略图、缓存目录设置、
+// 识别预处理）
+// ---------------------------------------------------------------------------
+
+test.describe('Volume Blocking Isolation', () => {
+  test.afterAll(async ({ request }) => {
+    await cleanupAllPrivateRoots(request);
+    await assertNoStrayRoots(request);
+  });
+
+  /**
+   * 在私有根下创建 `count` 个单页噪声图 ZIP 卷（高熵大图使封面生成 / 首图验证成本可感知），
+   * 扫描入库并返回解析后的卷 id 列表。
+   */
+  async function addNoiseVolumeIds(priv: PrivateRoot, count: number): Promise<number[]> {
+    for (let i = 0; i < count; i++) {
+      priv.addZipVolume(`noise${i}`, {
+        entries: [{ name: `${priv.name}__noise${i}.png`, data: buildNoisePng(800, 800, i + 1) }],
+      });
+    }
+    expect(await priv.sync()).toBe(count);
+    const ids: number[] = [];
+    for (let i = 0; i < count; i++) {
+      ids.push((await priv.resolveVolume(`noise${i}`)).id);
+    }
+    return ids;
+  }
+
+  /**
+   * 正常 - 多卷未生成缩略图并发请求封面期间普通 API 应该及时返回且封面均为有效 JPEG
+   * 场景：私有根造 12 个单页噪声大图 ZIP 卷（均无缩略图，按需生成耗时可感知）；并发请求各卷封面
+   *       `GET /api/volumes/:id/thumbnails/0`，同时请求 `POST /api/volumes` 与 `GET /api/volumes/:id`
+   * 预期：列表与详情在性能基线缩放的时限内返回（200）；各卷封面均 200 且为有效 JPEG（SOI 魔数 +
+   *       可解析尺寸）、缩略图文件落盘 `<data-dir>/thumbnails/<id>/0.jpg`
+   * 覆盖：docs/卷管理.md「缩略图」——缩略图按需生成的阻塞操作（读取、解码、缩放、编码、写盘）在
+   *       阻塞线程池执行，不占用异步执行线程
+   */
+  test('正常 - 多卷未生成缩略图并发请求封面期间普通 API 应该及时返回且封面均为有效 JPEG', async ({
+    request,
+    perfBaseline,
+  }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__thumb-blocking');
+    try {
+      const ids = await addNoiseVolumeIds(priv, 12);
+      for (const id of ids) {
+        expect(fs.existsSync(thumbFileOf(id)), `前置：卷 ${id} 不应已有缩略图`).toBe(false);
+      }
+
+      const thumbReads = ids.map((id) =>
+        request.get(`${BASE_URL}/api/volumes/${id}/thumbnails/0`),
+      );
+      const started = Date.now();
+      const [listRes, detailRes] = await Promise.all([
+        request.post(`${BASE_URL}/api/volumes`, { data: {} }),
+        request.get(`${BASE_URL}/api/volumes/${ids[0]}`),
+      ]);
+      const probeMs = Date.now() - started;
+      const limitMs = scaleMs(2000, perfBaseline);
+      expect(listRes.ok(), '并发生成缩略图期间列表 API 应成功').toBeTruthy();
+      expect(detailRes.status(), '并发生成缩略图期间详情 API 应成功').toBe(200);
+      expect(
+        probeMs,
+        `并发生成缩略图期间列表与详情应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+      ).toBeLessThan(limitMs);
+
+      const responses = await Promise.all(thumbReads);
+      for (let i = 0; i < ids.length; i++) {
+        const res = responses[i]!;
+        expect(res.status(), `卷 ${ids[i]} 封面应返回 200`).toBe(200);
+        const body = await res.body();
+        expect(body.length, `卷 ${ids[i]} 封面应非空`).toBeGreaterThan(0);
+        expect(body[0] === 0xff && body[1] === 0xd8, `卷 ${ids[i]} 封面应为 JPEG（SOI 魔数）`).toBe(
+          true,
+        );
+        const dims = jpegSize(body);
+        expect(dims.width, `卷 ${ids[i]} 封面应可解析宽高`).toBeGreaterThan(0);
+        expect(dims.height).toBeGreaterThan(0);
+        expect(fs.existsSync(thumbFileOf(ids[i]!)), `卷 ${ids[i]} 缩略图应落盘`).toBe(true);
+      }
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+
+  /**
+   * 正常 - 并发重新索引首图验证期间普通 API 应该及时返回且重新索引成功
+   * 场景：私有根造 8 个单页噪声大图 ZIP 卷；并发调用各卷 `POST /api/volumes/:id/reindex`
+   *       （探测 + 读取解码首图），同时请求 `POST /api/volumes` 与 `GET /api/volumes/:id`
+   * 预期：列表与详情在性能基线缩放的时限内返回（200）；各卷重新索引均成功（ok=true、
+   *       indexed=true、failed=false、页数 1）
+   * 覆盖：docs/卷管理.md「失败卷的重新索引」——重新索引的首图验证阻塞操作在阻塞线程池执行，
+   *       不占用异步执行线程
+   */
+  test('正常 - 并发重新索引首图验证期间普通 API 应该及时返回且重新索引成功', async ({
+    request,
+    perfBaseline,
+  }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__reindex-blocking');
+    try {
+      const ids = await addNoiseVolumeIds(priv, 8);
+
+      const reindexes = ids.map((id) =>
+        request.post(`${BASE_URL}/api/volumes/${id}/reindex`),
+      );
+      const started = Date.now();
+      const [listRes, detailRes] = await Promise.all([
+        request.post(`${BASE_URL}/api/volumes`, { data: {} }),
+        request.get(`${BASE_URL}/api/volumes/${ids[0]}`),
+      ]);
+      const probeMs = Date.now() - started;
+      const limitMs = scaleMs(2000, perfBaseline);
+      expect(listRes.ok(), '并发重新索引期间列表 API 应成功').toBeTruthy();
+      expect(detailRes.status(), '并发重新索引期间详情 API 应成功').toBe(200);
+      expect(
+        probeMs,
+        `并发重新索引期间列表与详情应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+      ).toBeLessThan(limitMs);
+
+      const responses = await Promise.all(reindexes);
+      for (let i = 0; i < ids.length; i++) {
+        const res = responses[i]!;
+        expect(res.ok(), `卷 ${ids[i]} 重新索引请求应返回 200`).toBeTruthy();
+        const body = (await res.json()) as {
+          ok: boolean;
+          volume?: { id: number; page_count: number; indexed: boolean; failed: boolean };
+        };
+        expect(body.ok, `卷 ${ids[i]} 探测与首图验证应通过`).toBe(true);
+        expect(body.volume?.id).toBe(ids[i]);
+        expect(body.volume?.indexed).toBe(true);
+        expect(body.volume?.failed).toBe(false);
+        expect(body.volume?.page_count).toBe(1);
+      }
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+
+  /**
+   * 正常 - 重置清空缩略图期间普通 API 应该及时返回且缩略图目录被清空
+   * 场景：私有根造 4 个单页噪声大图 ZIP 卷并生成缩略图落盘；并发发起重置（仅清缩略图）与列表探测
+   * 预期：列表在性能基线缩放的时限内返回（200）；重置成功；各卷缩略图子目录被清除、
+   *       缩略图根目录保留
+   * 覆盖：docs/卷管理.md「卷的变更事件」重置处理方——清空缩略图目录的同步文件系统操作在阻塞执行
+   *       上下文中执行，不占用异步执行线程
+   */
+  test('正常 - 重置清空缩略图期间普通 API 应该及时返回且缩略图目录被清空', async ({
+    request,
+    perfBaseline,
+  }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__reset-thumb-blocking');
+    try {
+      const ids = await addNoiseVolumeIds(priv, 4);
+      for (const id of ids) {
+        const res = await request.get(`${BASE_URL}/api/volumes/${id}/thumbnails/0`);
+        expect(res.status(), `前置：卷 ${id} 缩略图应生成`).toBe(200);
+        expect(fs.existsSync(thumbFileOf(id)), `前置：卷 ${id} 缩略图应落盘`).toBe(true);
+      }
+
+      const resetPromise = request.post(`${BASE_URL}/api/reset`, {
+        data: { clear_index: false, clear_labels: false, clear_thumbnails: true },
+      });
+      const started = Date.now();
+      const listRes = await request.post(`${BASE_URL}/api/volumes`, { data: {} });
+      const probeMs = Date.now() - started;
+      const limitMs = scaleMs(2000, perfBaseline);
+      expect(listRes.ok(), '重置清空缩略图期间列表 API 应成功').toBeTruthy();
+      expect(
+        probeMs,
+        `重置清空缩略图期间列表应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+      ).toBeLessThan(limitMs);
+
+      const resetRes = await resetPromise;
+      expect(resetRes.ok(), '重置请求应成功').toBeTruthy();
+      for (const id of ids) {
+        expect(fs.existsSync(thumbDirOf(id)), `重置后卷 ${id} 缩略图目录应被清空`).toBe(false);
+      }
+      expect(fs.existsSync(join(DATA_DIR, 'thumbnails')), '缩略图根目录应保留').toBe(true);
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+
+  /**
+   * 正常 - 修改缓存目录设置期间普通 API 应该及时返回且设置写入成功
+   * 场景：并发发起 `PATCH /api/settings` 修改 `compression_cache.cache_dir`（缓存目录校验与目标目录
+   *       刷新含同步文件系统 / 同步数据库操作）与列表探测
+   * 预期：列表在性能基线缩放的时限内返回（200）；设置写入成功且读回值等于新目录
+   * 覆盖：docs/大型压缩包图片缓存.md「缓存目录与更换」——设置应用的阻塞操作在阻塞线程池执行，
+   *       不占用异步执行线程
+   */
+  test('正常 - 修改缓存目录设置期间普通 API 应该及时返回且设置生效', async ({
+    request,
+    perfBaseline,
+  }) => {
+    const original = await readSettings(request);
+    const cacheDir = join(DATA_DIR, 'cache-dirs', 'settings-blocking');
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    try {
+      const patchPromise = request.patch(`${BASE_URL}/api/settings`, {
+        data: { 'compression_cache.cache_dir': cacheDir },
+      });
+      const started = Date.now();
+      const listRes = await request.post(`${BASE_URL}/api/volumes`, { data: {} });
+      const probeMs = Date.now() - started;
+      const limitMs = scaleMs(2000, perfBaseline);
+      expect(listRes.ok(), '修改缓存目录设置期间列表 API 应成功').toBeTruthy();
+      expect(
+        probeMs,
+        `修改缓存目录设置期间列表应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+      ).toBeLessThan(limitMs);
+
+      const patchRes = await patchPromise;
+      expect(patchRes.ok(), '缓存目录设置应写入成功').toBeTruthy();
+      const values = (await (
+        await request.get(`${BASE_URL}/api/settings`)
+      ).json()) as Record<string, string>;
+      expect(values['compression_cache.cache_dir']).toBe(cacheDir);
+    } finally {
+      await request.patch(`${BASE_URL}/api/settings`, {
+        data: { 'compression_cache.cache_dir': original['compression_cache.cache_dir'] ?? '' },
+      });
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * 正常 - 并发识别预处理期间普通 API 应该及时返回
+   * 场景：并发提交 4 个高熵大图（800×800 噪声 PNG）到 `POST /api/recognition`
+   * 预期：列表在性能基线缩放的时限内返回（200）；识别响应均为成功或引擎不可用降级（200 / 503）
+   * 覆盖：docs/自动翻译.md「识别内置管线」——预处理（解码 / 缩放 / 归一化）在阻塞线程池执行，
+   *       不占用异步执行线程
+   */
+  test('正常 - 并发识别预处理期间普通 API 应该及时返回', async ({ request, perfBaseline }) => {
+    const png = buildNoisePng(800, 800, 21);
+    const recognitions = Array.from({ length: 4 }, () =>
+      request.post(`${BASE_URL}/api/recognition`, {
+        data: png,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }),
+    );
+    const started = Date.now();
+    const listRes = await request.post(`${BASE_URL}/api/volumes`, { data: {} });
+    const probeMs = Date.now() - started;
+    const limitMs = scaleMs(2000, perfBaseline);
+    expect(listRes.ok(), '并发识别期间列表 API 应成功').toBeTruthy();
+    expect(
+      probeMs,
+      `并发识别期间列表应在限定时间内返回（上限 ${limitMs}ms，实测 ${probeMs}ms）`,
+    ).toBeLessThan(limitMs);
+
+    const responses = await Promise.all(recognitions);
+    for (const res of responses) {
+      expect(
+        [200, 503],
+        `识别响应应为成功（200）或引擎不可用降级（503），实际 ${res.status()}`,
+      ).toContain(res.status());
     }
   });
 });

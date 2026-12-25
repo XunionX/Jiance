@@ -376,15 +376,24 @@ impl VolumeService {
     /// 验证卷的第一张图片可读：用后即弃构造读取实现并读取、解码第 0 页。
     ///
     /// 只读取，不生成缩略图、不编码、不落盘、不改动缩略图文件；不校验失败位、不进句柄缓存、
-    /// 不写库、不落失败位。成功返回 `Ok(())`；失败返回可读原因文本（读取实现打开失败或读页 /
-    /// 解码失败，保留底层错误文本），落位与响应由调用方决定。
+    /// 不写库、不落失败位。打开读取实现与读取第 0 页在阻塞线程池执行。成功返回 `Ok(())`；失败
+    /// 返回可读原因文本（读取实现打开失败或读页 / 解码失败，保留底层错误文本），落位与响应由调用方决定。
     async fn verify_first_page_readable(&self, volume: &Volume) -> Result<(), String> {
-        let reader = io::read::open(volume.source_kind, Path::new(&volume.source_path))
-            .map_err(|e| format!("打开读取实现失败：{}", e))?;
-        reader
-            .read_page(0)
-            .map_err(|e| format!("读取第一页失败：{}", e))?;
-        Ok(())
+        let kind = volume.source_kind;
+        let path = PathBuf::from(&volume.source_path);
+        let result = tokio::task::spawn_blocking(move || {
+            let reader = io::read::open(kind, &path)
+                .map_err(|e| format!("打开读取实现失败：{}", e))?;
+            reader
+                .read_page(0)
+                .map_err(|e| format!("读取第一页失败：{}", e))?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(join_err) => Err(format!("首图验证任务执行失败：{}", join_err)),
+        }
     }
 
     /// 按卷记录取读取实现：缓存命中直接复用，未命中串行打开后入缓存。
@@ -434,10 +443,21 @@ impl VolumeService {
             }
         }
 
-        let reader = match io::read::open(volume.source_kind, Path::new(&volume.source_path)) {
-            Ok(reader) => reader,
-            Err(err) => {
+        let kind = volume.source_kind;
+        let path = PathBuf::from(volume.source_path.as_str());
+        let reader = match tokio::task::spawn_blocking(move || io::read::open(kind, &path)).await {
+            Ok(Ok(reader)) => reader,
+            Ok(Err(err)) => {
                 log::warn!("[io] open failure: volume={}, err={}", volume.id, err);
+                self.persist_failure(volume.id, VolumeFailureType::Open).await;
+                return Err(AppError::volume_unavailable(volume.id));
+            }
+            Err(join_err) => {
+                log::warn!(
+                    "[io] open task failed: volume={}, err={}",
+                    volume.id,
+                    join_err
+                );
                 self.persist_failure(volume.id, VolumeFailureType::Open).await;
                 return Err(AppError::volume_unavailable(volume.id));
             }
@@ -690,7 +710,8 @@ impl VolumeService {
     /// 单页读取统一路径：页缓存命中直接返回；未命中校验失败位后按缓存决策分流读取。
     ///
     /// 不适用缓存时读取原包；缓存就绪时读缓存目录；需要解压时发起解压任务并返回任务 id，
-    /// 调用方在任务成功后重试原请求。
+    /// 调用方在任务成功后重试原请求。读页阻塞操作（打开读取实现、读取与解码）在阻塞线程池
+    /// 执行，不占用异步执行线程；同卷多页可并行读取。
     /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；
     /// 页越界由读取实现判定并返回 `BadRequest`、原样透传不落位；读 / 解码失败经读失败落位后
     /// 返回统一错误；解压任务的文件读取失败落 `Open` 位并返回统一错误，其余任务失败为内部错误。
@@ -716,10 +737,21 @@ impl VolumeService {
             return Err(AppError::volume_unavailable(id));
         }
 
-        // 缓存适用性统一由缓存决策判定；不适用缓存时回落到原包读取。
+        // 缓存适用性统一由缓存决策判定（同步 FS / 同步 DB，在阻塞线程池执行）；不适用缓存时回落到原包读取。
+        let cache = self.compression_cache.clone();
+        let decision_volume = volume.clone();
+        let decision = tokio::task::spawn_blocking(move || cache.decide(&decision_volume))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         let mut cache_reader = None;
-        match self.compression_cache.decide(&volume) {
-            CacheDecision::UseCache(dir) => cache_reader = Some(io::read::open(VolumeKind::Folder, &dir)?),
+        match decision {
+            CacheDecision::UseCache(dir) => {
+                cache_reader = Some(
+                    tokio::task::spawn_blocking(move || io::read::open(VolumeKind::Folder, &dir))
+                        .await
+                        .map_err(|e| AppError::Internal(e.to_string()))??,
+                );
+            }
             CacheDecision::StartTask => match self.compression_cache.start_decompression(&volume).await {
                 Ok(task_id) => return Ok(Access::Accepted { task_id }),
                 Err(error) if error.kind == TaskErrorKind::FileRead => {
@@ -735,10 +767,11 @@ impl VolumeService {
             Some(reader) => reader,
             None => self.open_reader(&volume).await?,
         };
-        let data = match reader.read_page(page) {
-            Ok(d) => d,
-            Err(e @ AppError::BadRequest(_)) => return Err(e),
-            Err(_) => return Err(self.record_read_failure(id, page).await),
+        let handle = Arc::clone(&reader);
+        let data = match tokio::task::spawn_blocking(move || handle.read_page(page)).await {
+            Ok(Ok(data)) => data,
+            Ok(Err(e @ AppError::BadRequest(_))) => return Err(e),
+            Ok(Err(_)) | Err(_) => return Err(self.record_read_failure(id, page).await),
         };
         let bytes = data.bytes.clone();
         {
@@ -766,7 +799,8 @@ impl VolumeService {
     /// 成功后以返回页整段替换该范围的缓存条目。
     ///
     /// 不适用缓存时读取原包；缓存就绪时读缓存目录；需要解压时发起解压任务并返回任务 id，
-    /// 调用方在任务成功后重试原请求。
+    /// 调用方在任务成功后重试原请求。读页阻塞操作（打开读取实现、读取与解码）在阻塞线程池
+    /// 执行，不占用异步执行线程；同卷多页可并行读取。
     /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；其余读 / 解码
     /// 失败经读失败落位后返回统一错误。返回数据按页号升序，可能少于请求页数（到达卷末）。
     pub async fn get_pages(
@@ -802,10 +836,21 @@ impl VolumeService {
             return Err(AppError::volume_unavailable(id));
         }
 
-        // 缓存适用性统一由缓存决策判定；不适用缓存时回落到原包读取。
+        // 缓存适用性统一由缓存决策判定（同步 FS / 同步 DB，在阻塞线程池执行）；不适用缓存时回落到原包读取。
+        let cache = self.compression_cache.clone();
+        let decision_volume = volume.clone();
+        let decision = tokio::task::spawn_blocking(move || cache.decide(&decision_volume))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         let mut cache_reader = None;
-        match self.compression_cache.decide(&volume) {
-            CacheDecision::UseCache(dir) => cache_reader = Some(io::read::open(VolumeKind::Folder, &dir)?),
+        match decision {
+            CacheDecision::UseCache(dir) => {
+                cache_reader = Some(
+                    tokio::task::spawn_blocking(move || io::read::open(VolumeKind::Folder, &dir))
+                        .await
+                        .map_err(|e| AppError::Internal(e.to_string()))??,
+                );
+            }
             CacheDecision::StartTask => match self.compression_cache.start_decompression(&volume).await {
                 Ok(task_id) => return Ok(Access::Accepted { task_id }),
                 Err(error) if error.kind == TaskErrorKind::FileRead => {
@@ -821,10 +866,11 @@ impl VolumeService {
             Some(reader) => reader,
             None => self.open_reader(&volume).await?,
         };
-        let pages = match reader.read_pages(start, end) {
-            Ok(pages) => pages,
-            Err(e @ AppError::BadRequest(_)) => return Err(e),
-            Err(_) => return Err(self.record_read_failure(id, start).await),
+        let handle = Arc::clone(&reader);
+        let pages = match tokio::task::spawn_blocking(move || handle.read_pages(start, end)).await {
+            Ok(Ok(pages)) => pages,
+            Ok(Err(e @ AppError::BadRequest(_))) => return Err(e),
+            Ok(Err(_)) | Err(_) => return Err(self.record_read_failure(id, start).await),
         };
         {
             let mut c = self.page_cache.lock().unwrap();
@@ -856,7 +902,7 @@ impl VolumeService {
     ///
     /// 磁盘已有该页缩略图时直接返回、不重新生成（参数变更不会使既有缩略图失效）；未命中则按
     /// `params` 生成并回写。参数由调用方决定：单张按需路径传当前配置值，批量任务传任务开始时
-    /// 的快照。
+    /// 的快照。读页、解码、缩放、编码与写盘在阻塞线程池执行，不占用异步执行线程。
     async fn thumbnail_with_params(
         &self,
         id: i64,
@@ -875,40 +921,44 @@ impl VolumeService {
         if volume.is_failed() {
             return Err(AppError::volume_unavailable(id));
         }
+        // 打开读取实现（阻塞线程池）后，读取 + 解码 + 缩放 + 编码 + 写盘整段在阻塞线程池执行。
         // read_page 失败（open 已成功）：参数错误原样透传；
-        // 其余读取/解码失败（decode 发生在 io 层 decode_page 内，无法细分）→ Thumb 落位并返回统一错误。
+        // 其余读取/解码/编码失败（decode 发生在 io 层 decode_page 内，无法细分）→ Thumb 落位并返回统一错误。
         let reader = self.open_reader(&volume).await?;
-        let data = match reader.read_page(page) {
-            Ok(d) => d,
-            Err(e @ AppError::BadRequest(_)) => return Err(e),
-            Err(_) => return Err(self.record_read_failure(id, page).await),
-        };
+        let thumb_dir = AppConfig::thumb_dir_for(id);
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+            let data = reader.read_page(page)?;
 
-        let img = match load_from_memory(&data.bytes) {
-            Ok(i) => i,
-            Err(_) => return Err(self.record_read_failure(id, page).await),
-        };
+            let img = load_from_memory(&data.bytes)
+                .map_err(|e| AppError::Internal(format!("缩略图解码失败：{e}")))?;
 
-        let (w, h) = (data.width, data.height);
-        let (nw, nh) = if w > h {
-            (max_edge, (h * max_edge / w).max(1))
-        } else {
-            ((w * max_edge / h).max(1), max_edge)
-        };
+            let (w, h) = (data.width, data.height);
+            let (nw, nh) = if w > h {
+                (max_edge, (h * max_edge / w).max(1))
+            } else {
+                ((w * max_edge / h).max(1), max_edge)
+            };
 
-        let resized = img.resize(nw, nh, FilterType::Triangle);
-        let rgb = resized.to_rgb8();
-        let (aw, ah) = rgb.dimensions();
-        let mut output = Vec::new();
-        let mut encoder = JpegEncoder::new_with_quality(&mut output, jpeg_quality);
-        if encoder.encode(rgb.as_raw(), aw, ah, image::ExtendedColorType::Rgb8).is_err() {
-            return Err(self.record_read_failure(id, page).await);
+            let resized = img.resize(nw, nh, FilterType::Triangle);
+            let rgb = resized.to_rgb8();
+            let (aw, ah) = rgb.dimensions();
+            let mut output = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut output, jpeg_quality);
+            encoder
+                .encode(rgb.as_raw(), aw, ah, image::ExtendedColorType::Rgb8)
+                .map_err(|e| AppError::Internal(format!("缩略图编码失败：{e}")))?;
+
+            let _ = std::fs::create_dir_all(&thumb_dir);
+            let _ = std::fs::write(&thumb_path, &output);
+            Ok(output)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(e @ AppError::BadRequest(_))) => Err(e),
+            Ok(Err(_)) | Err(_) => Err(self.record_read_failure(id, page).await),
         }
-
-        let _ = tokio::fs::create_dir_all(AppConfig::thumb_dir_for(id)).await;
-        let _ = tokio::fs::write(&thumb_path, &output).await;
-
-        Ok(output)
     }
 
     /// 单张按需缩略图：每次以当前配置参数生成。
@@ -1024,6 +1074,9 @@ impl VolumeService {
     }
 
     /// 按卷 ID 删除磁盘缩略图子目录（`<thumb_dir>/<id>/`）。
+    ///
+    /// 同步文件系统操作，调用方须在阻塞执行上下文（如 `tokio::task::block_in_place`）中调用，
+    /// 不占用异步执行线程；删除失败只记日志、不中断。
     pub fn purge_thumbnails(&self, ids: &[i64]) {
         if ids.is_empty() {
             return;
@@ -1041,12 +1094,17 @@ impl VolumeService {
     /// 按卷 ID 批量清理该卷的全部缓存（页缓存 + 磁盘缩略图）。
     ///
     /// 内容变更 / 删卷后调用：卷内容已变或已删除，页缓存与缩略图均失效。空批为 no-op。
+    /// 页缓存清理为内存锁操作、留在调用线程；缩略图清理为同步文件系统操作，调用方须在阻塞执行
+    /// 上下文（如 `tokio::task::block_in_place`）中调用，不占用异步执行线程。
     pub fn purge_caches(&self, ids: &[i64]) {
         self.purge_page_cache(ids);
         self.purge_thumbnails(ids);
     }
 
     /// 清空整个缩略图目录树。
+    ///
+    /// 同步文件系统操作，调用方须在阻塞执行上下文（如 `tokio::task::block_in_place`）中调用，
+    /// 不占用异步执行线程；删除 / 重建失败只记日志、不中断。
     pub fn purge_thumbnails_all(&self) {
         let dir = AppConfig::thumb_dir();
         if dir.exists() {

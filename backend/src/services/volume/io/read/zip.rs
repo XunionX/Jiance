@@ -5,8 +5,7 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
@@ -16,7 +15,7 @@ use crate::models::volume::PageData;
 use super::{decode_page, VolumeIOReadHandle};
 
 pub(crate) struct ZipReader {
-    archive: Mutex<ZipArchive<File>>,
+    path: PathBuf,
     pages: Vec<usize>,
 }
 
@@ -40,9 +39,17 @@ impl ZipReader {
         entries.sort_by(|(_, a), (_, b)| natord::compare(a, b));
         let pages = entries.into_iter().map(|(index, _)| index).collect();
         Ok(Self {
-            archive: Mutex::new(archive),
+            path: path.to_path_buf(),
             pages,
         })
+    }
+
+    /// 独立打开一次归档；供单次读取使用，不跨请求共享。
+    fn open_archive(
+        path: &Path,
+    ) -> Result<ZipArchive<File>, Box<dyn std::error::Error + Send + Sync>> {
+        let file = File::open(path)?;
+        Ok(ZipArchive::new(file)?)
     }
 
     /// 读取 ZIP 第 `idx` 个条目内容（解压到内存）。
@@ -65,9 +72,11 @@ impl VolumeIOReadHandle for ZipReader {
             .pages
             .get(page)
             .ok_or_else(|| AppError::BadRequest(format!("Page {} out of range", page)))?;
-        let mut archive = self.archive.lock().unwrap();
-        let bytes = Self::read_entry(&mut archive, idx)
-            .map_err(|e| AppError::Internal(format!("zip read failed (page {}): {}", page, e)))?;
+        let wrap_error = |e: Box<dyn std::error::Error + Send + Sync>| {
+            AppError::Internal(format!("zip read failed (page {}): {}", page, e))
+        };
+        let mut archive = Self::open_archive(&self.path).map_err(wrap_error)?;
+        let bytes = Self::read_entry(&mut archive, idx).map_err(wrap_error)?;
         decode_page(page, bytes)
     }
 
@@ -76,7 +85,10 @@ impl VolumeIOReadHandle for ZipReader {
             return Ok(Vec::new());
         }
         let end = end.min(self.pages.len() - 1);
-        let mut archive = self.archive.lock().unwrap();
+        let wrap_error = |e: Box<dyn std::error::Error + Send + Sync>| {
+            AppError::Internal(format!("zip read failed (page {}): {}", start, e))
+        };
+        let mut archive = Self::open_archive(&self.path).map_err(wrap_error)?;
         let mut result = Vec::with_capacity(end - start + 1);
         for page in start..=end {
             let idx = self.pages[page];

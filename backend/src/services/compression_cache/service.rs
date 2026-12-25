@@ -419,35 +419,42 @@ impl CompressionCacheService {
 
     /// 清理这些卷的缓存：删除正式目录与临时目录、删除账目行并清除内存账目。
     ///
-    /// 逐卷处理，任一步失败只记日志并继续。
+    /// 逐卷处理，任一步失败只记日志并继续；账目查询、目录删除与账目删除等同步数据库 / 文件系统
+    /// 操作在阻塞线程池执行，内存账目在清理后移除。
     async fn purge_cached_volumes(&self, ids: &[i64]) {
         for &id in ids {
-            let mut directories = Vec::new();
-            if let Some(entry) = self.state.entry(id) {
-                if !entry.current_dir.is_empty() {
-                    directories.push(PathBuf::from(entry.current_dir));
-                }
-            }
+            let state = self.state.clone();
+            let sync_db = self.sync_db.clone();
             let cache_dir = self.config.lock().unwrap().cache_dir.clone();
-            if !cache_dir.is_empty() {
-                directories.push(PathBuf::from(&cache_dir).join(format!(".archive-tmp-{id}")));
-            }
-            for path in directories {
-                if !path.exists() {
-                    continue;
+            let result = tokio::task::spawn_blocking(move || {
+                let mut directories = Vec::new();
+                if let Some(entry) = state.entry(id) {
+                    if !entry.current_dir.is_empty() {
+                        directories.push(PathBuf::from(entry.current_dir));
+                    }
                 }
-                let directory = path.display().to_string();
-                match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => log::error!("删除卷 {id} 的缓存目录 {directory} 失败：{err}"),
-                    Err(err) => log::error!("执行删除卷 {id} 的缓存目录 {directory} 的阻塞任务失败：{err}"),
+                if !cache_dir.is_empty() {
+                    directories.push(PathBuf::from(&cache_dir).join(format!(".archive-tmp-{id}")));
                 }
-            }
-            if let Err(err) = self.sync_db.execute_sync(
-                "DELETE FROM compression_cache_state WHERE volume_id = ?",
-                &[&id],
-            ) {
-                log::error!("删除卷 {id} 的缓存账目失败：{err}");
+                for path in directories {
+                    if !path.exists() {
+                        continue;
+                    }
+                    let directory = path.display().to_string();
+                    if let Err(err) = std::fs::remove_dir_all(&path) {
+                        log::error!("删除卷 {id} 的缓存目录 {directory} 失败：{err}");
+                    }
+                }
+                if let Err(err) = sync_db.execute_sync(
+                    "DELETE FROM compression_cache_state WHERE volume_id = ?",
+                    &[&id],
+                ) {
+                    log::error!("删除卷 {id} 的缓存账目失败：{err}");
+                }
+            })
+            .await;
+            if let Err(err) = result {
+                log::error!("执行卷 {id} 的缓存清理阻塞任务失败：{err}");
             }
             self.state.forget(&[id]);
         }
@@ -508,17 +515,17 @@ impl CompressionCacheService {
 
     fn update_cache_dir(&self, cache_dir: String) -> Result<(), String> {
         let should_migrate = {
-            let mut config = self.config.lock().unwrap();
-            let should_migrate = config.cache_dir != cache_dir && !cache_dir.is_empty();
-            if should_migrate {
-                let separator = std::path::MAIN_SEPARATOR.to_string();
-                self.sync_db
-                    .execute_sync("UPDATE compression_cache_state SET target_dir = rtrim(?, ?) || ? || volume_id", &[&cache_dir, &separator.as_str(), &separator.as_str()])
-                    .map_err(|err| format!("刷新压缩包缓存目标目录失败：{err}"))?;
-            }
-            config.cache_dir = cache_dir;
-            should_migrate
+            let config = self.config.lock().unwrap();
+            config.cache_dir != cache_dir && !cache_dir.is_empty()
         };
+        if should_migrate {
+            // 同步数据库写不在配置锁内执行：数据库失败时不更新内存配置
+            let separator = std::path::MAIN_SEPARATOR.to_string();
+            self.sync_db
+                .execute_sync("UPDATE compression_cache_state SET target_dir = rtrim(?, ?) || ? || volume_id", &[&cache_dir, &separator.as_str(), &separator.as_str()])
+                .map_err(|err| format!("刷新压缩包缓存目标目录失败：{err}"))?;
+        }
+        self.config.lock().unwrap().cache_dir = cache_dir;
 
         if should_migrate {
             self.migration_generation.fetch_add(1, Ordering::SeqCst);

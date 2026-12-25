@@ -264,7 +264,7 @@ impl VolumeEventHandler<VolumeResetEvent> for ResetWriteHandler {
         if events.iter().any(|e| e.clear_thumbnails) {
             let volumes = self.volumes.clone();
             ctx.defer(DeferredTask::new("缩略图目录清空", move || {
-                volumes.purge_thumbnails_all();
+                tokio::task::block_in_place(|| volumes.purge_thumbnails_all());
             }));
         }
         Ok(())
@@ -408,7 +408,7 @@ impl CachePurgeHandler {
         }
         let volumes = self.volumes.clone();
         ctx.defer(DeferredTask::new("卷缓存清理", move || {
-            volumes.purge_caches(&ids);
+            tokio::task::block_in_place(|| volumes.purge_caches(&ids));
         }));
     }
 }

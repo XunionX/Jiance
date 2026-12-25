@@ -137,10 +137,11 @@ impl OcrEngine for BuiltinOcrEngine {
             .select_provider()
             .map_err(|e| RecognitionError::Unavailable(e.to_string()))?;
 
-        // 预处理在调用线程完成（纯 CPU 拷贝，开销小）；推理与模型加载在阻塞线程池执行
-        let input = preprocess(image)?;
+        // 预处理（解码 / 缩放 / 归一化）与推理、模型加载均在阻塞线程池执行
         let engine = self.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let image = image.to_vec();
+        let outcome = tokio::task::spawn_blocking(move || -> Result<PageRecognition, RecognitionError> {
+            let input = preprocess(&image)?;
             engine
                 .with_loaded(&provider, "识别会话", |loaded| {
                     let DetectionInput {
