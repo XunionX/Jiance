@@ -28,11 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Makefile 顶部是 `include .env`，而 .env 被 .gitignore 排除；CI 不补空文件会直接
-      # 报 "No rule to make target '.env'"。
-      - name: 补齐 .env
-        run: touch .env
-
       # ort 把 ONNX Runtime 以静态库链入，链接期需要 C++ 标准库开发文件（g++）。
       - name: 安装系统依赖
         run: |
@@ -72,9 +67,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - name: 补齐 .env
-        run: touch .env
 
       - name: 安装系统依赖
         run: |
@@ -123,9 +115,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      - name: 补齐 .env
-        run: touch .env
 
       - uses: pnpm/action-setup@v4
         with:

@@ -21,8 +21,24 @@ readonly JIANCE_MIHON_VERSION="$(
     done < "${GRADLE_PROPERTIES}"
 )"
 readonly RELEASE_DIR="${WORKSPACE_ROOT}/release/mihon"
-readonly APK_PATH="${MODULE_DIR}/build/outputs/apk/debug/jiance-mihon-debug.apk"
-readonly RELEASE_APK_PATH="${RELEASE_DIR}/jiance-mihon-${JIANCE_MIHON_VERSION}-debug.apk"
+readonly APK_PATH="${MODULE_DIR}/build/outputs/apk/release/jiance-mihon-release.apk"
+readonly RELEASE_APK_PATH="${RELEASE_DIR}/jiance-mihon-${JIANCE_MIHON_VERSION}.apk"
+
+MISSING_SIGNING_VARS=""
+for var_name in MIHON_KEYSTORE_PATH MIHON_KEYSTORE_PASSWORD MIHON_KEY_ALIAS MIHON_KEY_PASSWORD; do
+    if [[ -z "${!var_name:-}" ]]; then
+        MISSING_SIGNING_VARS="${MISSING_SIGNING_VARS:+${MISSING_SIGNING_VARS} }${var_name}"
+    fi
+done
+if [[ -n "${MISSING_SIGNING_VARS}" ]]; then
+    printf '错误：缺少签名凭据环境变量：%s。请在仓库根 .env 或进程环境中配置。\n' "${MISSING_SIGNING_VARS}" >&2
+    exit 1
+fi
+
+if [[ ! -f "${MIHON_KEYSTORE_PATH}" ]]; then
+    printf '错误：keystore 文件不存在：%s（MIHON_KEYSTORE_PATH）。\n' "${MIHON_KEYSTORE_PATH}" >&2
+    exit 1
+fi
 
 if ! command -v docker; then
     printf '错误：未找到 docker，无法构建 Mihon 扩展。\n' >&2
@@ -46,9 +62,14 @@ docker run --rm \
     --volume "${GRADLE_CACHE_DIR}:/gradle-cache:Z" \
     --volume "${ANDROID_USER_DIR}:/android-home:Z" \
     --volume "${SDK_LICENSES_DIR}:/opt/android/licenses:Z" \
+    --volume "${MIHON_KEYSTORE_PATH}:/keystore.jks:ro" \
+    --env MIHON_KEYSTORE_PATH=/keystore.jks \
+    --env MIHON_KEYSTORE_PASSWORD \
+    --env MIHON_KEY_ALIAS \
+    --env MIHON_KEY_PASSWORD \
     "${IMAGE}" \
-    bash -c 'yes | sdkmanager --licenses --sdk_root="${ANDROID_SDK_ROOT}" && ./gradlew --no-daemon --console=plain --stacktrace testDebugUnitTest assembleDebug'
+    bash -c 'yes | sdkmanager --licenses --sdk_root="${ANDROID_SDK_ROOT}" && ./gradlew --no-daemon --console=plain --stacktrace testDebugUnitTest assembleRelease'
 
 mkdir -p "${RELEASE_DIR}"
 cp "${APK_PATH}" "${RELEASE_APK_PATH}"
-printf 'Mihon debug APK: %s\n' "${RELEASE_APK_PATH}"
+printf 'Mihon release APK: %s\n' "${RELEASE_APK_PATH}"

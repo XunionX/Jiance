@@ -1,6 +1,15 @@
 JIANCE_PORT ?= 8080
 
-include .env
+-include .env
+
+# Mihon release 签名凭据：来自 .env 或进程环境；仅 package mihon 的 build.sh 进程获得，其余 recipe 不导出
+unexport MIHON_KEYSTORE_PATH MIHON_KEYSTORE_PASSWORD MIHON_KEY_ALIAS MIHON_KEY_PASSWORD
+ifneq ($(filter mihon,$(MAKECMDGOALS)),)
+package: export MIHON_KEYSTORE_PATH := $(MIHON_KEYSTORE_PATH)
+package: export MIHON_KEYSTORE_PASSWORD := $(MIHON_KEYSTORE_PASSWORD)
+package: export MIHON_KEY_ALIAS := $(MIHON_KEY_ALIAS)
+package: export MIHON_KEY_PASSWORD := $(MIHON_KEY_PASSWORD)
+endif
 
 # ---- 打包配置 ----
 PACKAGE_DIR := release
@@ -105,14 +114,21 @@ DEV_PORT ?= 18081
 # ---- agent 专用环境（与用户 make dev 完全错开：端口、数据目录、静态目录）----
 # 数据目录仅存在于 workspace 内：.agent-workspaces/<NAME>/.agent-workspace/
 # （agent-envcheck 强制 agent 命令只能在 workspace 内运行，并硬校验数据目录位于 ws 根之下）
-AGENT_PORT ?= 28080
-AGENT_VITE_PORT ?= 6173
+# ws 名派生端口（唯一实现）：ws 名 = ws 根目录名；slot = int(sha256(ws 名) 前 8 位十六进制字符, 16) % 50；
+# 返回 "后端端口 前端端口"（agent-backend = 28081 + slot，agent-frontend = 6174 + slot；同名恒定，异名不同）
+AGENT_DERIVED_PORTS = $(shell h=$$(printf '%s' '$(1)' | sha256sum | cut -c1-8); s=$$((0x$$h % 50)); echo $$((28081 + s)) $$((6174 + s)))
+AGENT_WS_NAME := $(notdir $(CURDIR))
+AGENT_PORTS := $(call AGENT_DERIVED_PORTS,$(AGENT_WS_NAME))
+AGENT_PORT := $(word 1,$(AGENT_PORTS))
+AGENT_VITE_PORT := $(word 2,$(AGENT_PORTS))
+# 命名端口映射（唯一声明处；名字全局固定，值由 ws 名派生）；启动输出从此解析
+AGENT_NAMED_PORTS := agent-backend=$(AGENT_PORT) agent-frontend=$(AGENT_VITE_PORT)
 AGENT_WS := $(CURDIR)/.agent-workspace
 AGENT_LIBS := $(AGENT_WS)/libraries
 AGENT_LOGS := $(AGENT_WS)/logs
 AGENT_STATIC := $(AGENT_WS)/static
 # agent e2e 调试专用数据目录：ws 内另开，与手工调试的 AGENT_WS 物理分离；
-# 端口沿用 ws 根 .env（AGENT_PORT / AGENT_VITE_PORT），不新增端口
+# 端口按 ws 名派生（AGENT_PORT / AGENT_VITE_PORT），不新增端口
 AGENT_E2E_WS := $(CURDIR)/.agent-workspace/e2e-data
 AGENT_E2E_LOGS := $(AGENT_E2E_WS)/logs
 # agent-e2e-* 的保留开关：与 agent-ws-* 一致，默认起停都清空 e2e-data；KEEP=1 才保留
@@ -122,10 +138,8 @@ KEEP :=
 # db/ 与 thumbnails/ 由后端 ensure_dirs 自建（见 backend/src/config.rs）
 
 # ---- agent 代码级隔离 workspace（git worktree，每个任务一个）----
-# 端口分配：主工作区 28080/6173；ws 从 28081/6174 起向上探测空闲端口
+# ws 端口按 ws 名派生（AGENT_DERIVED_PORTS），不探测、不写 ws .env
 AGENT_WS_DIR := .agent-workspaces
-AGENT_WS_BACKEND_RANGE := 28081 28130
-AGENT_WS_VITE_RANGE := 6174 6223
 # agent-ws-* 命令参数：必须由命令行传入（如 make agent-ws-create NAME=xxx）。
 # 此处显式置空以屏蔽环境中同名变量（如 NAME=Workbench 等）被 make 继承导致误判。
 # 命令行传入的变量优先级高于 Makefile 定义，不受影响。
@@ -177,6 +191,8 @@ agent-status: agent-envcheck
 	@if [ -f $(AGENT_LOGS)/frontend.pid ] && kill -0 $$(cat $(AGENT_LOGS)/frontend.pid) 2>/dev/null; then echo "agent frontend : running (pid $$(cat $(AGENT_LOGS)/frontend.pid))"; else echo "agent frontend : not running"; fi
 
 agent-dev: agent-bootstrap
+	@if bash -c 'exec 3<>/dev/tcp/127.0.0.1/$(AGENT_PORT)' 2>/dev/null; then echo "错误: 后端端口 $(AGENT_PORT) 已被占用（可能是残留进程），先 make agent-stop 或结束占用该端口的进程" >&2; exit 1; fi
+	@if bash -c 'exec 3<>/dev/tcp/127.0.0.1/$(AGENT_VITE_PORT)' 2>/dev/null; then echo "错误: 前端端口 $(AGENT_VITE_PORT) 已被占用（可能是残留进程），先 make agent-stop 或结束占用该端口的进程" >&2; exit 1; fi
 	@bash -c 'JIANCE_PORT=$(AGENT_PORT) JIANCE_DATA_DIR=$(AGENT_WS) setsid nohup cargo run --manifest-path backend/Cargo.toml -- --port $(AGENT_PORT) --data-dir $(AGENT_WS) </dev/null >$(AGENT_LOGS)/backend.log 2>&1 & disown; echo $$! > $(AGENT_LOGS)/backend.pid'
 	@echo "agent backend pid: $$(cat $(AGENT_LOGS)/backend.pid 2>/dev/null || echo '?')"
 	@bash -c 'JIANCE_BACKEND_PORT=$(AGENT_PORT) setsid nohup pnpm -C frontend exec vite --port $(AGENT_VITE_PORT) --strictPort --host 127.0.0.1 </dev/null >$(AGENT_LOGS)/frontend.log 2>&1 & disown; echo $$! > $(AGENT_LOGS)/frontend.pid'
@@ -184,8 +200,7 @@ agent-dev: agent-bootstrap
 	@echo "agent frontend pid: $$(cat $(AGENT_LOGS)/frontend.pid 2>/dev/null || echo '?')"
 	@sleep 1
 	@echo ""
-	@echo "agent 后端 → http://127.0.0.1:$(AGENT_PORT)"
-	@echo "agent 前端 → http://127.0.0.1:$(AGENT_VITE_PORT)"
+	@for kv in $(AGENT_NAMED_PORTS); do echo "$${kv%%=*} → http://127.0.0.1:$${kv#*=}"; done
 	@echo "所有数据在: $(AGENT_WS)  (git ignored)"
 	@echo "查看日志:  tail -f $(AGENT_LOGS)/backend.log"
 	@echo "停止服务:  make agent-stop"
@@ -202,7 +217,7 @@ agent-reset: agent-envcheck
 	@echo "已清空 $(AGENT_WS)，下次 agent-dev 会自动重建"
 
 # ---- agent e2e 调试环境（ws 内起停由 agent 控制，e2e 只连接）----
-#   端口沿用 ws 根 .env；数据目录另开为 AGENT_E2E_WS，与手工调试数据分离
+#   端口按 ws 名派生；数据目录另开为 AGENT_E2E_WS，与手工调试数据分离
 #   make agent-e2e-dev           起 ws 栈（后端 --data-dir e2e-data + vite）；启动前清空 e2e-data
 #   make agent-e2e-dev KEEP=1    保留上一轮 e2e-data（续用 / 追查）后启动
 #   make agent-e2e-stop          停栈并清空 e2e-data（默认）
@@ -212,8 +227,8 @@ agent-e2e-dev: agent-envcheck
 	case "/$(AGENT_E2E_WS)/" in *"/../"*) echo "错误: e2e 数据目录 $(AGENT_E2E_WS) 含 .. 段，拒绝执行" >&2; exit 1;; esac
 	@if [ -f $(AGENT_LOGS)/backend.pid ] && kill -0 $$(cat $(AGENT_LOGS)/backend.pid) 2>/dev/null; then echo "错误: agent-dev 正在运行并占用 ws 端口 $(AGENT_PORT)；e2e 与 agent-dev 共用 ws 端口，请先 make agent-stop" >&2; exit 1; fi
 	@if [ -f $(AGENT_E2E_LOGS)/backend.pid ] && kill -0 $$(cat $(AGENT_E2E_LOGS)/backend.pid) 2>/dev/null; then echo "错误: agent-e2e 已在运行，先 make agent-e2e-stop" >&2; exit 1; fi
-	@if (exec 3<>/dev/tcp/127.0.0.1/$(AGENT_PORT)) 2>/dev/null; then echo "错误: 后端端口 $(AGENT_PORT) 已被占用（可能是残留进程），先 make agent-e2e-stop 或 make agent-stop" >&2; exit 1; fi
-	@if (exec 3<>/dev/tcp/127.0.0.1/$(AGENT_VITE_PORT)) 2>/dev/null; then echo "错误: 前端端口 $(AGENT_VITE_PORT) 已被占用（可能是残留进程），先 make agent-e2e-stop 或 make agent-stop" >&2; exit 1; fi
+	@if bash -c 'exec 3<>/dev/tcp/127.0.0.1/$(AGENT_PORT)' 2>/dev/null; then echo "错误: 后端端口 $(AGENT_PORT) 已被占用（可能是残留进程），先 make agent-e2e-stop 或 make agent-stop" >&2; exit 1; fi
+	@if bash -c 'exec 3<>/dev/tcp/127.0.0.1/$(AGENT_VITE_PORT)' 2>/dev/null; then echo "错误: 前端端口 $(AGENT_VITE_PORT) 已被占用（可能是残留进程），先 make agent-e2e-stop 或 make agent-stop" >&2; exit 1; fi
 	@if [ "$(KEEP)" = "1" ]; then echo "保留上一轮 e2e 数据（KEEP=1）：$(AGENT_E2E_WS)"; else rm -rf $(AGENT_E2E_WS); echo "已清空 e2e 数据：$(AGENT_E2E_WS)（默认；保留用 KEEP=1）"; fi
 	@mkdir -p $(AGENT_E2E_LOGS)
 	@if [ ! -x $(CURDIR)/e2e/node_modules/.bin/playwright ]; then echo "=== 安装 e2e 依赖（首次，npm ci）==="; npm --prefix "$(CURDIR)/e2e" ci || exit 1; fi
@@ -221,8 +236,7 @@ agent-e2e-dev: agent-envcheck
 	@bash -c 'JIANCE_BACKEND_PORT=$(AGENT_PORT) setsid nohup pnpm -C frontend exec vite --port $(AGENT_VITE_PORT) --strictPort --host 127.0.0.1 </dev/null >$(AGENT_E2E_LOGS)/frontend.log 2>&1 & disown; echo $$! > $(AGENT_E2E_LOGS)/frontend.pid'
 	@sleep 1
 	@echo ""
-	@echo "e2e 后端 → http://127.0.0.1:$(AGENT_PORT)  (--data-dir $(AGENT_E2E_WS))"
-	@echo "e2e 前端 → http://127.0.0.1:$(AGENT_VITE_PORT)"
+	@for kv in $(AGENT_NAMED_PORTS); do name=$${kv%%=*}; port=$${kv#*=}; if [ "$$name" = "agent-backend" ]; then echo "$$name → http://127.0.0.1:$$port  (--data-dir $(AGENT_E2E_WS))"; else echo "$$name → http://127.0.0.1:$$port"; fi; done
 	@echo "跑用例：  cd $(CURDIR)/e2e && npx playwright test tests/<模块>.spec.ts"
 	@echo "停止：    make agent-e2e-stop（默认清空数据；KEEP=1 保留）"
 	@echo "日志：    $(AGENT_E2E_LOGS)/backend.log / frontend.log"
@@ -245,49 +259,9 @@ agent-ws-create:
 	fi; \
 	git worktree add -b task/$(NAME) $(AGENT_WS_DIR)/$(NAME) HEAD || exit 1; \
 	mkdir -p "$(AGENT_WS_DIR)"; \
-	if ! command -v flock >/dev/null 2>&1; then \
-		echo "错误: 缺少 flock，无法原子分配 ws 端口" >&2; \
-		git worktree remove --force $(AGENT_WS_DIR)/$(NAME); \
-		git branch -D task/$(NAME) 2>/dev/null; \
-		exit 1; \
-	fi; \
-	exec 9>"$(AGENT_WS_DIR)/.port-lock"; \
-	flock 9; \
-	USED_PORTS=" "; \
-	for envf in "$(AGENT_WS_DIR)"/*/.env; do \
-		[ -f "$$envf" ] || continue; \
-		for key in AGENT_PORT AGENT_VITE_PORT; do \
-			v=$$(sed -n "s/^$$key=//p" "$$envf" | head -n 1); \
-			[ -n "$$v" ] && USED_PORTS="$$USED_PORTS$$v "; \
-		done; \
-	done; \
-	port_taken() { case " $$USED_PORTS " in *" $$1 "*) return 0;; *) return 1;; esac; }; \
-	WS_BACKEND_PORT=""; \
-	for p in $$(seq $(AGENT_WS_BACKEND_RANGE)); do \
-		if port_taken "$$p"; then continue; fi; \
-		if ! (exec 3<>/dev/tcp/127.0.0.1/$$p) 2>/dev/null; then WS_BACKEND_PORT=$$p; USED_PORTS="$$USED_PORTS$$p "; break; fi; \
-	done; \
-	if [ -z "$$WS_BACKEND_PORT" ]; then \
-		echo "错误: 后端端口 $(AGENT_WS_BACKEND_RANGE) 范围内无空闲端口" >&2; \
-		flock -u 9; \
-		git worktree remove --force $(AGENT_WS_DIR)/$(NAME); \
-		git branch -D task/$(NAME) 2>/dev/null; \
-		exit 1; \
-	fi; \
-	WS_FRONTEND_PORT=""; \
-	for p in $$(seq $(AGENT_WS_VITE_RANGE)); do \
-		if port_taken "$$p"; then continue; fi; \
-		if ! (exec 3<>/dev/tcp/127.0.0.1/$$p) 2>/dev/null; then WS_FRONTEND_PORT=$$p; USED_PORTS="$$USED_PORTS$$p "; break; fi; \
-	done; \
-	if [ -z "$$WS_FRONTEND_PORT" ]; then \
-		echo "错误: 前端端口 $(AGENT_WS_VITE_RANGE) 范围内无空闲端口" >&2; \
-		flock -u 9; \
-		git worktree remove --force $(AGENT_WS_DIR)/$(NAME); \
-		git branch -D task/$(NAME) 2>/dev/null; \
-		exit 1; \
-	fi; \
-	printf "AGENT_PORT=%s\nAGENT_VITE_PORT=%s\n" "$$WS_BACKEND_PORT" "$$WS_FRONTEND_PORT" > $(AGENT_WS_DIR)/$(NAME)/.env; \
-	flock -u 9; \
+	WS_PORTS="$(call AGENT_DERIVED_PORTS,$(NAME))"; \
+	WS_BACKEND_PORT="$${WS_PORTS%% *}"; \
+	WS_FRONTEND_PORT="$${WS_PORTS##* }"; \
 	echo "=== 在 ws 内安装前端依赖（pnpm install）==="; \
 	if ! pnpm -C $(AGENT_WS_DIR)/$(NAME)/frontend install; then \
 		echo "错误: ws 内前端依赖安装失败（pnpm install）" >&2; \
@@ -435,15 +409,7 @@ agent-ws-clean:
 agent-ws-status:
 	@git worktree list
 	@echo "  ---"
-	@for d in $(AGENT_WS_DIR)/*/; do \
-		if [ -d "$$d" ]; then \
-			name="$${d%/}"; \
-			name="$${name##*/}"; \
-			bp="$$(grep "^AGENT_PORT=" "$$d/.env" 2>/dev/null | cut -d= -f2)"; \
-			vp="$$(grep "^AGENT_VITE_PORT=" "$$d/.env" 2>/dev/null | cut -d= -f2)"; \
-			echo "workspace $$name: 后端端口 $${bp:-?}  前端端口 $${vp:-?}"; \
-		fi; \
-	done
+	@$(foreach n,$(patsubst $(AGENT_WS_DIR)/%/,%,$(wildcard $(AGENT_WS_DIR)/*/)),printf 'workspace %s: 后端端口 %s  前端端口 %s\n' '$(n)' '$(word 1,$(call AGENT_DERIVED_PORTS,$(n)))' '$(word 2,$(call AGENT_DERIVED_PORTS,$(n)))';)
 
 # ---- agent 查询脚本沙箱（固定容器入口，主工作区 / ws 内均可运行）----
 # 脚本统一放 OpenCode 临时目录（os.tmpdir()/opencode/scripts），权限模式 **/opencode/scripts/*。
@@ -493,7 +459,7 @@ lint:
 	$(MAKE) license-check
 
 # COMIC_ROOT：宿主机漫画库根目录，run 时挂载进容器供后端扫描。
-# 由用户在仓库根 .env 配置（Makefile include .env；模板见 .env.example），
+# 由用户在仓库根 .env 配置（Makefile -include .env；模板见 .env.example），
 # 数据根归用户配置，Makefile 不设默认值。
 run:
 	@if [ -z "$(strip $(COMIC_ROOT))" ]; then \

@@ -100,7 +100,7 @@ docker pull docker.io/beevelop/android:v2026.03.1
 make package mihon
 ```
 
-产物为 `release/mihon/jiance-mihon-<插件版本>-debug.apk`，详见 `clients/mihon/README.md`。
+产物为 `release/mihon/jiance-mihon-<插件版本>.apk`，详见 `clients/mihon/README.md`。
 
 ### 4. 容器化运行与测试
 

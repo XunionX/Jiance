@@ -42,6 +42,19 @@ permissions:
   - action: shell
     resource: "make license-check*"
     effect: allow
+  # 禁止读取 / 修改 .env（`**/.env` 覆盖任意目录；根级 `.env` 无目录前缀，需单独一条）
+  - action: read
+    resource: "**/.env"
+    effect: deny
+  - action: read
+    resource: ".env"
+    effect: deny
+  - action: edit
+    resource: "**/.env"
+    effect: deny
+  - action: edit
+    resource: ".env"
+    effect: deny
 ---
 
 # 静态检查

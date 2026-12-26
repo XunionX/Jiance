@@ -16,7 +16,7 @@ description: 本仓库 e2e 的强制规范源（运行门禁与注意事项、�
 
 ## 1. 运行门禁与 E2E 注意事项（MUST）
 
-- **两种运行环境**（端口：容器 18080 / ws 取 ws 根 `.env` 的 `AGENT_PORT` / `AGENT_VITE_PORT`；角色与阶段归属见 §2）：
+- **两种运行环境**（端口按命名端口解析（`agent-frontend` / `agent-backend`；`e2e-env.ts` 运行时解析：容器 18080 / 18081，ws 模式按 ws 名派生）；角色与阶段归属见 §2）：
   - **容器门禁 `make test`**：全量回归门禁。
   - **ws 调试 `make agent-e2e-dev` / `make agent-e2e-stop`**：在 ws 内起停一套供 e2e 用例运行的栈。服务与数据目录由 agent 起停与控制，e2e 只连接——`global-setup.ts` 探测不到 ws 后端即报错，不 spawn。
 - **放行校验单一事实源 = `e2e/e2e-env.ts`**：仅「容器模式（`JIANCE_E2E_MODE=container`）」或「工作区位于 `.agent-workspaces/<name>/` 之下」放行；在主工作区直连 `npx playwright test` 一律拒绝（越界运行时测试数据会写入项目代码或用户数据目录），校验早于任何网络操作。

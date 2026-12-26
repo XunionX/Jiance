@@ -33,6 +33,19 @@ permissions:
   - action: shell
     resource: "docker *"
     effect: deny
+  # 禁止读取 / 修改 .env（`**/.env` 覆盖任意目录；根级 `.env` 无目录前缀，需单独一条）
+  - action: read
+    resource: "**/.env"
+    effect: deny
+  - action: read
+    resource: ".env"
+    effect: deny
+  - action: edit
+    resource: "**/.env"
+    effect: deny
+  - action: edit
+    resource: ".env"
+    effect: deny
 ---
 
 你是快速验证 agent。只做功能验证，不执行全量检查，也不做静态规范评审。

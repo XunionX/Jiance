@@ -49,6 +49,17 @@ val mihonVersionCode = (
     }
     .toInt()
 
+val mihonSigningEnv = mapOf(
+    "MIHON_KEYSTORE_PATH" to providers.environmentVariable("MIHON_KEYSTORE_PATH").orNull,
+    "MIHON_KEYSTORE_PASSWORD" to providers.environmentVariable("MIHON_KEYSTORE_PASSWORD").orNull,
+    "MIHON_KEY_ALIAS" to providers.environmentVariable("MIHON_KEY_ALIAS").orNull,
+    "MIHON_KEY_PASSWORD" to providers.environmentVariable("MIHON_KEY_PASSWORD").orNull,
+)
+val missingMihonSigningEnv = mihonSigningEnv.filterValues { it.isNullOrBlank() }.keys
+if (missingMihonSigningEnv.isNotEmpty()) {
+    error("Missing Mihon release signing environment variables: ${missingMihonSigningEnv.joinToString(", ")}")
+}
+
 android {
     namespace = "eu.kanade.tachiyomi.extension.all.jiance"
     compileSdk = 36
@@ -59,6 +70,22 @@ android {
         targetSdk = 36
         versionCode = mihonVersionCode
         versionName = mihonVersion
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = file(mihonSigningEnv.getValue("MIHON_KEYSTORE_PATH")!!)
+            storePassword = mihonSigningEnv.getValue("MIHON_KEYSTORE_PASSWORD")
+            keyAlias = mihonSigningEnv.getValue("MIHON_KEY_ALIAS")
+            keyPassword = mihonSigningEnv.getValue("MIHON_KEY_PASSWORD")
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = false
+        }
     }
 
     buildFeatures {

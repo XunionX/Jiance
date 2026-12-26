@@ -6,10 +6,9 @@
 import { defineConfig } from '@playwright/test';
 import { resolveE2eEnv } from './e2e-env';
 
-// 端口解析前移到 config 加载期：ws 模式取 ws 根 .env 的 AGENT_VITE_PORT，容器模式取镜像
-// ENV 的 JIANCE_PORT。不能依赖 globalSetup 写回 process.env——config 早于 globalSetup 加载，
-// 否则 ws 模式会回落 18080（容器端口）。
-const { port } = resolveE2eEnv();
+// 命名地址解析前移到 config 加载期（命名端口 agent-frontend，由 e2e-env 统一解析）。
+// 不能依赖 globalSetup 写回 process.env——config 早于 globalSetup 加载。
+const { frontendUrl } = resolveE2eEnv();
 
 export default defineConfig({
   testDir: './tests',
@@ -18,16 +17,16 @@ export default defineConfig({
   retries: 0,
   timeout: 30000,
   use: {
-    baseURL: `http://localhost:${port}`,
+    baseURL: frontendUrl,
     // 预设新手引导已读标记（jiance-onboarded=1），跳过首次访问自动弹出的 OnboardingTour 浮层，
     // 避免其遮罩拦截既有 e2e 的点击/滚轮 actionability。localStorage 在页面任何脚本执行前注入，
-    // 保证首次渲染时标记已存在。origin 必须与 baseURL 一致——端口随运行环境变化（容器 18080 /
-    // ws 为 AGENT_VITE_PORT），因此按解析出的端口内联生成，不能读固定 origin 的 storage-state.json。
+    // 保证首次渲染时标记已存在。origin 必须与 baseURL 一致——命名地址随运行环境变化，
+    // 因此按解析出的命名地址内联生成，不能读固定 origin 的 storage-state.json。
     storageState: {
       cookies: [],
       origins: [
         {
-          origin: `http://localhost:${port}`,
+          origin: frontendUrl,
           localStorage: [{ name: 'jiance-onboarded', value: '1' }],
         },
       ],

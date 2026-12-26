@@ -12,14 +12,15 @@
  * - 卷域操作：列表（按根过滤、翻页取全量）、单卷详情、单方向邻居
  *
  * 契约：
- * - 后端地址取 `JIANCE_PORT`（容器内 18080），与 `playwright.config.ts` 的 baseURL 同源
+ * - 后端地址取命名端口 `agent-frontend` 解析的 `AGENT_FRONTEND_URL`（`BASE_URL`），与 `playwright.config.ts` 的 baseURL 同源
  * - 域函数只做收发与 JSON 解析，不吞状态码：非预期状态由调用方断言；
  *   注册库根时后端对已存在的路径返回 400，调用方按「已注册」语义处理
  * - 卷列表 `page` 从 0 开始、`per_page` 上限 200
  */
 import type { APIRequestContext } from '@playwright/test';
+import { resolveE2eEnv } from '../../e2e-env';
 
-export const BASE_URL = `http://localhost:${process.env.JIANCE_PORT || 18080}`;
+export const BASE_URL = resolveE2eEnv().frontendUrl;
 
 export interface JsonResponse {
   readonly ok: boolean;

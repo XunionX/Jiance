@@ -1,6 +1,6 @@
 # 阶段5 · 逐任务自动执行（图5，全程在任务命名空间内）
 
-1. **创建命名空间并切换工作区**：在主工作区执行 `make agent-ws-create NAME=<任务名>`（自动建 worktree 与分支 `task/<任务名>`、探测空闲端口、生成 ws 根 `.env`）；创建成功后立即调用 `tools.opencode.session.move`，把当前会话切到新建 ws 的绝对路径（项目根下 `.agent-workspaces/<任务名>`），并在正文告知用户已切换。切换在下一个安全边界生效；切换前涉及 ws 的命令仍用绝对路径 / workdir 指向 ws。任务名记入会话，供 `/ws-ckpt`、`/ws-merge` 识别；后续命令、git 查看、sub-agent 全部在 ws 内执行（无需 NAME 参数）
+1. **创建命名空间并切换工作区**：在主工作区执行 `make agent-ws-create NAME=<任务名>`（自动建 worktree 与分支 `task/<任务名>`、按 ws 名派生端口）；创建成功后立即调用 `tools.opencode.session.move`，把当前会话切到新建 ws 的绝对路径（项目根下 `.agent-workspaces/<任务名>`），并在正文告知用户已切换。切换在下一个安全边界生效；切换前涉及 ws 的命令仍用绝对路径 / workdir 指向 ws。任务名记入会话，供 `/ws-ckpt`、`/ws-merge` 识别；后续命令、git 查看、sub-agent 全部在 ws 内执行（无需 NAME 参数）
 2. 逐任务自动执行（**实施与验证都在 `.agent-workspaces/<任务名>/` 内**，ws 路径由 PM 在每次 executor / static-check / quick-check 等 sub-agent prompt 中显式给出）
 
 图5 是任务层完整视图——从进入任务到三项验证都通过后自动提交、进入下一个任务，全部完成后停下等待用户明确确认实现：

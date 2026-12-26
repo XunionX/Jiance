@@ -5,9 +5,6 @@ permissions:
   - action: edit
     resource: "*"
     effect: allow
-  - action: read
-    resource: ".agent-workspaces/*/.env"
-    effect: allow
   - action: shell
     resource: "*"
     effect: allow
@@ -28,6 +25,19 @@ permissions:
     effect: deny
   - action: shell
     resource: "docker *"
+    effect: deny
+  # 禁止读取 / 修改 .env（`**/.env` 覆盖任意目录；根级 `.env` 无目录前缀，需单独一条）
+  - action: read
+    resource: "**/.env"
+    effect: deny
+  - action: read
+    resource: ".env"
+    effect: deny
+  - action: edit
+    resource: "**/.env"
+    effect: deny
+  - action: edit
+    resource: ".env"
     effect: deny
 ---
 
@@ -95,7 +105,7 @@ permissions:
 - 根据 PM 已写入任务书文件的当前版本（完整调用链、函数清单、函数形状、函数内容、数据保证与信任边界、校验所有权、非目标、验收标准）实施
 - 每次调用由 PM 给出**任务书文件绝对路径、文件版本、少量硬约束与输出格式**；目标、ws / NAME、验收标准等执行上下文从该文件读取。实施严格限定在该文件版本的清单、修改形态与文件范围内、不得越界，以「任务书文件 + 验收标准」为边界
 - **只改本次调用范围内的内容**（设计文档 / 业务代码 / 测试）：按任务书完整交付，任务必须编译通过、测试通过；验收标准由 PM 判定，你只需把范围内的内容做到位
-- **功能调通与测试**：任务必须编译通过；按任务书补写 / 更新并跑通本任务测试、做功能调试：`make agent-e2e-dev` 起 ws 栈（数据目录 `<ws>/.agent-workspace/e2e-data`，端口沿用 ws `.env`）→ 在 `<ws>/e2e` 下 `npx playwright test tests/<模块>.spec.ts`（可再细到 `-g "用例名"`，也可指定多个 spec）定向跑指定用例 → 需要看界面时用 Playwright 驱动真实界面调试 → `make agent-e2e-stop` 停栈（起停默认都清空 e2e-data；需要保留现场时两条命令都加 `KEEP=1`）
+- **功能调通与测试**：任务必须编译通过；按任务书补写 / 更新并跑通本任务测试、做功能调试：`make agent-e2e-dev` 起 ws 栈（数据目录 `<ws>/.agent-workspace/e2e-data`，端口按命名端口（`agent-backend` / `agent-frontend`）自动解析，`make agent-e2e-dev` 启动输出给出地址）→ 在 `<ws>/e2e` 下 `npx playwright test tests/<模块>.spec.ts`（可再细到 `-g "用例名"`，也可指定多个 spec）定向跑指定用例 → 需要看界面时用 Playwright 驱动真实界面调试 → `make agent-e2e-stop` 停栈（起停默认都清空 e2e-data；需要保留现场时两条命令都加 `KEEP=1`）
 - 参考 AGENTS.md 中的架构/模式/陷阱信息以确保代码质量。
 
 ## 汇报格式（MUST：只汇报改了什么）

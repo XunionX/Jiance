@@ -18,7 +18,7 @@ export default async function globalSetup() {
   // 环境放行校验单一事实源（e2e-env）：容器模式（make test）或 ws 工作区（make agent-e2e-dev
   // 起的 ws 栈）之一放行，其余拒绝。必须最先执行——早于任何网络操作（主工作区直连时测试数据
   // 会写入项目代码或用户数据目录）。
-  const { mode, port, backendPort, dataDir } = resolveE2eEnv();
+  const { mode, frontendUrl, backendUrl, dataDir } = resolveE2eEnv();
 
   const agentTmp = resolve(__dirname, '..', '.agent-workspace', 'tmp');
 
@@ -37,8 +37,8 @@ export default async function globalSetup() {
 
   if (mode === 'container') {
     // 容器模式：镜像入口已起服务；未起时兜底 spawn（保持既有行为）。
-    // 探测用后端端口而非反代端口，避免后端未就绪时 /api 经反代 502 误判而重复 spawn。
-    const serverAlreadyRunning = await checkServer(backendPort, 15);
+    // 探测用后端命名地址而非反代端口，避免后端未就绪时 /api 经反代 502 误判而重复 spawn。
+    const serverAlreadyRunning = await checkServer(backendUrl, 15);
     if (!serverAlreadyRunning) {
       const backendPath = resolve(__dirname, '..', 'target', 'debug', 'jiance');
 
@@ -48,7 +48,7 @@ export default async function globalSetup() {
 
       serverProcess = spawn(backendPath, [
         '--host', '127.0.0.1',
-        '--port', String(backendPort),
+        '--port', new URL(backendUrl).port,
         '--data-dir', dataDir as string,
       ], {
         // 后端 tracing 业务日志由 RUST_LOG 管理，测试场景直接丢弃，不转发到控制台、不落日志文件
@@ -61,10 +61,10 @@ export default async function globalSetup() {
   } else {
     // ws 模式：服务与数据目录由 agent 用 make agent-e2e-dev / agent-e2e-stop 起停与控制，
     // e2e 只连接，不 spawn / 不 kill / 不清理。
-    const serverAlreadyRunning = await checkServer(backendPort, 30);
+    const serverAlreadyRunning = await checkServer(backendUrl, 30);
     if (!serverAlreadyRunning) {
       throw new Error(
-        `ws e2e 后端未就绪（127.0.0.1:${backendPort}）。e2e 不负责启停服务：` +
+        `ws e2e 后端未就绪（${backendUrl}）。e2e 不负责启停服务：` +
         `请在 ws 根执行 make agent-e2e-dev 后重跑。`,
       );
     }
@@ -73,11 +73,11 @@ export default async function globalSetup() {
   const maxRetries = 30;
   for (let i = 0; i < maxRetries; i++) {
     try {
-      // 完整链路验证：代理端口（playwright baseURL）经 vite preview 转发到后端
-      const response = await fetch(`http://localhost:${port}/api/settings`);
+      // 完整链路验证：代理地址（playwright baseURL）经 vite preview 转发到后端
+      const response = await fetch(`${frontendUrl}/api/settings`);
       if (response.ok) {
         // 注册共享组根（幂等）并完成一次基线扫描（与各 spec setup 同一助手）
-        await ensureSharedRootsFromBaseUrl(`http://localhost:${port}`);
+        await ensureSharedRootsFromBaseUrl(frontendUrl);
         return;
       }
     } catch {
@@ -86,13 +86,13 @@ export default async function globalSetup() {
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 
-  throw new Error(`Server failed to start on port ${port}`);
+  throw new Error(`Server failed to start at ${frontendUrl}`);
 }
 
-async function checkServer(port: number, retries: number): Promise<boolean> {
+async function checkServer(baseUrl: string, retries: number): Promise<boolean> {
   for (let i = 0; i < retries; i++) {
     try {
-      const response = await fetch(`http://localhost:${port}/api/settings`);
+      const response = await fetch(`${baseUrl}/api/settings`);
       if (response.ok) return true;
     } catch { /* server not up yet */ }
     await new Promise((r) => setTimeout(r, 500));

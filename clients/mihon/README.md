@@ -37,29 +37,63 @@
 docker pull docker.io/beevelop/android:v2026.03.1
 ```
 
+构建产物使用 release keystore 签名。签名凭据从仓库根 `.env` 读取（Makefile 导入并导出给构建脚本），也可经进程环境传入：
+
+| 变量 | 含义 |
+|---|---|
+| `MIHON_KEYSTORE_PATH` | keystore 文件路径，本地填宿主机绝对路径 |
+| `MIHON_KEYSTORE_PASSWORD` | keystore 密码 |
+| `MIHON_KEY_ALIAS` | 密钥别名 |
+| `MIHON_KEY_PASSWORD` | 密钥密码 |
+
+keystore 文件不入库（仓库根 `.gitignore` 已忽略 `*.jks` / `*.keystore`，仓库任意位置均不跟踪），首次构建前在本地生成：
+
+```sh
+keytool -genkeypair -keystore /path/to/jiance-mihon-release.jks -alias jiance-mihon -keyalg RSA -keysize 2048 -validity 10000
+```
+
+命令会提示设置 keystore 密码（对应 `MIHON_KEYSTORE_PASSWORD`）与密钥密码（对应 `MIHON_KEY_PASSWORD`）；`-alias` 的值对应 `MIHON_KEY_ALIAS`。
+
+缺少任一变量或 keystore 文件不存在时，脚本打印缺失的变量名或路径并退出，不产出 APK。
+
 在任务工作区根目录执行：
 
 ```sh
 make package mihon
 ```
 
-该命令只构建 Mihon，不会编译或打包主程序；Mihon 构建先运行单元测试，再构建 debug APK。Gradle 缓存、Gradle 发行包、Android 许可证与 debug 签名持久化在任务工作区的 `.agent-workspace/mihon-build/`：
+该命令只构建 Mihon，不会编译或打包主程序；Mihon 构建先运行单元测试，再构建 release 签名 APK。Gradle 缓存、Gradle 发行包与 Android 许可证持久化在任务工作区的 `.agent-workspace/mihon-build/`：
 
 | 目录 | 用途 |
 |---|---|
 | `gradle/` | Gradle 用户目录、依赖与 Wrapper 发行包缓存 |
 | `sdk-licenses/` | Android SDK 许可证；挂载到 `/opt/android/licenses`，构建前由 `sdkmanager --licenses` 写入 |
-| `android/` | `ANDROID_USER_HOME`，仅持久化 debug 签名 |
+| `android/` | `ANDROID_USER_HOME` |
 
-源码目录挂载为容器工作目录。构建成功后，脚本在任务工作区根目录创建 `release/mihon/`，将 debug APK 复制为：
+源码目录挂载为容器工作目录，`MIHON_KEYSTORE_PATH` 指向的 keystore 文件只读挂载到容器 `/keystore.jks`。构建成功后，脚本在任务工作区根目录创建 `release/mihon/`，将签名后的 release APK 复制为：
 
 ```text
-release/mihon/jiance-mihon-<plugin-version>-debug.apk
+release/mihon/jiance-mihon-<plugin-version>.apk
 ```
 
 `<plugin-version>` 取自 `JIANCE_MIHON_VERSION`；当前版本为 `1.6.1`。
 
-镜像缺失时脚本会给出拉取提示并退出。debug 签名仅用于本地安装验证，不用于正式发布。
+镜像缺失时脚本会给出拉取提示并退出。
+
+## 发布
+
+Mihon 扩展走独立发布链路：推送 tag `mihon-v<版本>` 触发 `.github/workflows/mihon-release.yml`，构建正式签名 APK 并发布为 GitHub Release。tag 版本必须等于 `JIANCE_MIHON_VERSION`，格式不符或两者不一致时 workflow 失败、不发布。主程序 `v*` 发布不包含 APK。
+
+发布凭据由 GitHub Secrets 提供：
+
+| Secret | 含义 |
+|---|---|
+| `MIHON_KEYSTORE_BASE64` | release keystore 文件的 base64（`base64 -w0 <keystore 路径>`） |
+| `MIHON_KEYSTORE_PASSWORD` | keystore 密码 |
+| `MIHON_KEY_ALIAS` | 密钥别名 |
+| `MIHON_KEY_PASSWORD` | 密钥密码 |
+
+发布的 Release 不标 latest（`--latest=false`），不顶掉主程序的 latest。
 
 ## 目录
 

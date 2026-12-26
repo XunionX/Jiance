@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # 发版全量构建：推送 v* 标签（或手动触发）时跑全量验证（静态检查 + 容器化 E2E）
-# 与全量产物（主程序 Linux/Windows 包 + Mihon 扩展 APK），tag 时挂到 GitHub Release。
+# 与主程序产物（Linux/Windows 包），tag 时挂到 GitHub Release。
 name: Release
 
 on:
@@ -27,10 +27,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      # Makefile 顶部是 `include .env`，而 .env 被 .gitignore 排除；不补空文件 make 会直接报错。
-      - name: 补齐 .env
-        run: touch .env
 
       # ort 把 ONNX Runtime 以静态库链入，链接期需要 C++ 标准库开发文件（g++）。
       - name: 安装系统依赖
@@ -71,9 +67,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 补齐 .env
-        run: touch .env
-
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -91,15 +84,12 @@ jobs:
         run: make test
 
   package:
-    name: 全量打包（主程序 + Mihon）
+    name: 全量打包（主程序）
     needs: [lint, e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      - name: 补齐 .env
-        run: touch .env
 
       # zip 用于 Windows 产物归档；clang / lld / llvm 是 cargo-xwin 交叉编译 MSVC 目标所需。
       - name: 安装系统依赖
@@ -139,28 +129,11 @@ jobs:
       - name: make package
         run: make package
 
-      # Mihon 构建脚本不会自动拉取镜像；Gradle/Android 缓存落 .agent-workspace/mihon-build。
-      - name: 拉取 Mihon 构建镜像
-        run: docker pull docker.io/beevelop/android:v2026.03.1
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            .agent-workspace/mihon-build/gradle
-            .agent-workspace/mihon-build/android
-            .agent-workspace/mihon-build/sdk-licenses
-          key: mihon-${{ runner.os }}-${{ hashFiles('clients/mihon/gradle/**', 'clients/mihon/build.gradle.kts', 'clients/mihon/settings.gradle.kts', 'clients/mihon/gradle.properties') }}
-
-      - name: make package mihon
-        run: make package mihon
-
       - name: 上传打包产物
         uses: actions/upload-artifact@v4
         with:
           name: jiance-release
-          path: |
-            release/jiance-*
-            release/mihon/*.apk
+          path: release/jiance-*
           if-no-files-found: error
 
   publish:
@@ -185,7 +158,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release/jiance-* release/mihon/*.apk --clobber
+            gh release upload "$GITHUB_REF_NAME" release/jiance-* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" release/jiance-* release/mihon/*.apk --generate-notes
+            gh release create "$GITHUB_REF_NAME" release/jiance-* --generate-notes
           fi

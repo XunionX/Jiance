@@ -19,10 +19,10 @@
 |---|---|
 | 本地开发（用户） | `make dev`（后端 18081 + 前端 5173，数据落 `~/.local/share/jiance-dev`） |
 | 开发环境初始化 | `make init`（安装缺失组件、前端依赖、Playwright、addlicense；初始化容器运行：缺 docker 时把 podman 装到用户目录并软链 `docker` 到 podman） |
-| Agent 开发 | `make agent-dev`（后端 28081+ / 前端 6174+，数据落 ws 内 `.agent-workspace/`，仅 ws 内运行） |
+| Agent 开发 | `make agent-dev`（端口按 ws 名派生，数据落 ws 内 `.agent-workspace/`，仅 ws 内运行） |
 | Agent 启动/停止/重置/状态 | `make agent-bootstrap`（幂等）/ `make agent-stop` / `make agent-reset` / `make agent-status` |
 | 任务命名空间 | `make agent-ws-create NAME=<任务名>`（主工作区）/ `make agent-ws-status`；ws 内 `make agent-commit MSG_FILE=<路径>`（提交）；主工作区 `make agent-ws-merge NAME=<任务名> MSG_FILE=<路径>` / `make agent-ws-clean NAME=<任务名>`；PM 流程内自动经 committer 提交（登记格式见 skill `task-commit`）；用户手动触发 `/ws-ckpt`（临时保存 / 手动提交）/ `/ws-merge`（合并成 1 个正式提交）/ `/ws-clean` / `/ws-commit`（非 PM 流程的普通提交） |
-| Agent e2e 调试 | `make agent-e2e-dev` / `make agent-e2e-stop`（端口沿用 ws `.env`，数据落 ws 内 `.agent-workspace/e2e-data`；起停默认都清空，`KEEP=1` 保留）；起好后在 ws 的 `e2e/` 下 `npx playwright test tests/<模块>.spec.ts` |
+| Agent e2e 调试 | `make agent-e2e-dev` / `make agent-e2e-stop`（端口按 ws 名派生，数据落 ws 内 `.agent-workspace/e2e-data`；起停默认都清空，`KEEP=1` 保留）；起好后在 ws 的 `e2e/` 下 `npx playwright test tests/<模块>.spec.ts` |
 | Agent 查询脚本沙箱 | 脚本写 OpenCode 临时目录的 `scripts/` 下，`make agent-script SCRIPT=<绝对路径>`（固定容器内执行，只读挂载当前工作区、输出到 OpenCode 临时目录 `out/`）；工具不足时改 `scripts/sandbox/Containerfile` 后 `make agent-sandbox-image` 重建 |
 | 独立类型检查 | `pnpm --dir frontend typecheck` |
 | 构建（前后端） | `make build` |

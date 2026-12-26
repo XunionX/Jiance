@@ -66,6 +66,7 @@ e2e 规则唯一来源：项目 skill `e2e`（落点、命名、运行门禁、�
 - ❌ **禁止异常路径只 `unwrap_or(default)` 却不写 e2e 验证**
 - ❌ **禁止混用本地与网络操作** — 执行命令时本地操作与网络操作必须拆分为两条独立命令；禁止在"对比"场景下于同一工具调用中同时查看网络内容与本地内容
 - ❌ **禁止通过命令行变量覆盖将 agent 数据目录指向 ws 外** — 如 `make AGENT_WS=<ws 外路径> agent-dev`；`agent-envcheck`/`agent-bootstrap` 硬校验拦截（报错退出且不启动任何进程）
+- ❌ **禁止读取 / 修改 / 输出 `.env`** — 含 Read、Grep 与 shell 命令（如 `cat` / `grep` / `echo` 等）；`.env` 是用户本地环境配置，由 make 等进程自行加载；agent 需要的端口地址按命名端口自动解析（见 §4.3）
 
 ### 3.3 权限认知
 
@@ -184,21 +185,20 @@ e2e 规则唯一来源：项目 skill `e2e`（落点、命名、运行门禁、�
 - Agent 所有数据落命名空间内 `.agent-workspaces/<任务名>/.agent-workspace/`（git ignored）
 - 临时探针（`FIXME-DEBUG-*`）的截图/输出必须放 `.agent-workspaces/<任务名>/.agent-workspace/tmp/`
 - 释放前必须运行 `grep -r "FIXME-DEBUG" backend/src frontend/src` 确认无残留
-- 每个命名空间自带 `.agent-workspace/`（数据隔离目录，即 `.agent-workspaces/<任务名>/.agent-workspace/`）与 ws 根 `.env`（端口配置：后端 28081+/前端 6174+），多命名空间并行不冲突
+- 每个命名空间自带 `.agent-workspace/`（数据隔离目录，即 `.agent-workspaces/<任务名>/.agent-workspace/`）；端口由 ws 名派生（见 §4.3），多命名空间并行（派生端口冲突时启动报错，见 §4.3）
 
 ### 4.2 工作区布局
 
 ```
 .agent-workspaces/<任务名>/
-├── .agent-workspace/          # 数据目录（随 ws 创建，ws 删除即消失）
-│   ├── db/jiance.db               # SQLite（与用户 ~/.local/share/jiance 无关）
-│   ├── thumbnails/                # 缩略图（--data-dir 派生）
-│   ├── libraries/                # agent 测试漫画库（zip/folder），经 /api/library-roots 挂入
-│   ├── static/                   # 预留静态目录（后端纯 API 已不再消费；agent 前端由 vite 提供）
-│   ├── logs/                      # backend.log / frontend.log / *.pid
-│   ├── e2e-data/                  # e2e 调试数据目录（agent-e2e-dev 的 --data-dir，与手工调试数据分离）
-│   └── README.txt
-└── .env                          # AGENT_PORT / AGENT_VITE_PORT（agent-ws-create 自动生成）
+└── .agent-workspace/          # 数据目录（随 ws 创建，ws 删除即消失）
+    ├── db/jiance.db               # SQLite（与用户 ~/.local/share/jiance 无关）
+    ├── thumbnails/                # 缩略图（--data-dir 派生）
+    ├── libraries/                # agent 测试漫画库（zip/folder），经 /api/library-roots 挂入
+    ├── static/                   # 预留静态目录（后端纯 API 已不再消费；agent 前端由 vite 提供）
+    ├── logs/                      # backend.log / frontend.log / *.pid
+    ├── e2e-data/                  # e2e 调试数据目录（agent-e2e-dev 的 --data-dir，与手工调试数据分离）
+    └── README.txt
 ```
 
 | 子目录 | 用途 | 写入方 | 清理 |
@@ -216,15 +216,17 @@ Agent 可按需新建子目录（如 `tmp/`、`screenshots/`），但必须落�
 
 | 维度 | 用户命令（`make dev`） | Agent 命令（`make agent-dev`，在 ws 内） |
 |---|---|---|
-| 后端端口 | 18081 | ws 根 `.env` 的 `AGENT_PORT`（默认 28081 起探测空闲） |
-| 前端端口 | 5173 | ws 根 `.env` 的 `AGENT_VITE_PORT`（默认 6174 起探测空闲） |
+| 后端端口 | 18081 | 命名端口 `agent-backend` |
+| 前端端口 | 5173 | 命名端口 `agent-frontend` |
 | 数据目录 | `~/.local/share/jiance-dev`（项目名 jiance-dev 派生） | `.agent-workspace`（`--data-dir` 显式指定；e2e 调试为 `.agent-workspace/e2e-data`） |
 | 后端 db | `~/.local/share/jiance-dev/db/jiance.db` | `.agent-workspace/db/jiance.db` |
 | 缩略图 | `~/.local/share/jiance-dev/thumbnails/` | `.agent-workspace/thumbnails/` |
 | 日志 | 用户自己重定向 | `.agent-workspace/logs/*.log` |
 | 静态目录 | `frontend/dist` | `frontend/dist`（共用构建产物） |
 
-隔离实现机制：后端数据目录统一由 `--data-dir`（env `JIANCE_DATA_DIR`）指定（默认 = 系统数据目录 + 项目名 `JIANCE_APP_NAME`）；agent 链路在 Makefile 层将 `--data-dir` 显式指向 ws 内 `.agent-workspace/`（db/jiance.db 与 thumbnails/ 均由后端从数据目录派生、`ensure_dirs` 自建），并**硬校验数据目录位于当前 ws 根之下**（agent-envcheck 字符串级前缀校验 + agent-bootstrap 物理路径校验，拦截 `make AGENT_WS=<ws 外路径>` 命令行覆盖与 `..` 段绕过）。`18080` 被 `make test` 占用，ws 从 28081/6174 起探测空闲端口（`/dev/tcp` 探测：连得上 = 被占用），多 ws 并行不冲突。
+ws 的端口按命名端口由 ws 名（`.agent-workspaces/<任务名>` 的 `<任务名>`）确定性派生：`slot = int(sha256(ws 名) 前 8 位十六进制字符, 16) % 50`，`agent-backend = 28081 + slot`，`agent-frontend = 6174 + slot`；同一 ws 名恒定同一对端口，不同 ws 名不同。
+
+隔离实现机制：后端数据目录统一由 `--data-dir`（env `JIANCE_DATA_DIR`）指定（默认 = 系统数据目录 + 项目名 `JIANCE_APP_NAME`）；agent 链路在 Makefile 层将 `--data-dir` 显式指向 ws 内 `.agent-workspace/`（db/jiance.db 与 thumbnails/ 均由后端从数据目录派生、`ensure_dirs` 自建），并**硬校验数据目录位于当前 ws 根之下**（agent-envcheck 字符串级前缀校验 + agent-bootstrap 物理路径校验，拦截 `make AGENT_WS=<ws 外路径>` 命令行覆盖与 `..` 段绕过）。`18080` 被 `make test` 占用，派生端口被占用时启动报错，不换端口。
 
 ### 4.4 命名空间机制与 `make agent-ws-*` 命令
 
@@ -235,7 +237,7 @@ Agent 可按需新建子目录（如 `tmp/`、`screenshots/`），但必须落�
 #### 环境隔离
 
 - **数据隔离**：每个命名空间拥有独立的 `.agent-workspace/` 数据目录（db、缩略图、日志等均不跨命名空间共享，详见 §4.2）
-- **端口隔离**：后端/前端端口按命名空间独立分配（28081/6174 起探测空闲），见 §4.3 速查表
+- **端口隔离**：后端/前端端口按 ws 名派生，见 §4.3
 - **分支隔离**：每个命名空间使用独立的 git worktree 与 `task/<名>` 分支，多命名空间并行开发互不干扰
 
 #### agent-envcheck 校验
@@ -246,7 +248,7 @@ Agent 可按需新建子目录（如 `tmp/`、`screenshots/`），但必须落�
 
 | 命令 | 用途 | 调用者 |
 |---|---|---|
-| `make agent-ws-create NAME=<名>` | 创建命名空间（worktree + 分支 + 端口探测 + `.env` + 复制 gitignored 工具 tools/，主工作区缺失则报错回滚） | PM agent（主工作区执行） |
+| `make agent-ws-create NAME=<名>` | 创建命名空间（worktree + 分支 + 复制 gitignored 工具 tools/，主工作区缺失则报错回滚） | PM agent（主工作区执行） |
 | `make agent-commit MSG_FILE=<信息文件路径>` | 提交当前目录全部改动（有工作区在 ws 内执行，无工作区在主工作区执行；无 NAME 参数）——PM 自动提交 / `/ws-ckpt`（登记格式见 skill `task-commit`）、`/ws-commit`（正式格式）使用 | committer agent（由命令执行者 / PM 通知） |
 | `make agent-ws-merge NAME=<名> MSG_FILE=<信息文件路径>` | 合并任务分支回主干并清理 worktree / 分支 / 数据目录（主工作区执行） | merger agent（由命令执行者通知） |
 | `make agent-ws-clean NAME=<名>` | 清理命名空间（主工作区执行） | merger agent（由命令执行者通知） |

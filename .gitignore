@@ -24,7 +24,7 @@ thumbs.db
 /launcher/tauri/gen/
 /launcher/tauri/target/
 
-# agent 代码级隔离 workspace（git worktree，每个任务一个；.env 随 worktree 删除）
+# agent 代码级隔离 workspace（git worktree，每个任务一个）
 /.agent-workspaces/
 
 # IDE / Editor
@@ -52,6 +52,10 @@ node_modules/
 
 # 发布包
 /release/
+
+# Mihon release 签名 keystore（仓库任意位置均不入库）
+*.jks
+*.keystore
 
 # TS 增量构建产物
 *.tsbuildinfo

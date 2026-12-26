@@ -20,6 +20,19 @@ permissions:
   - action: shell
     resource: "date*"
     effect: allow
+  # 禁止读取 / 修改 .env（`**/.env` 覆盖任意目录；根级 `.env` 无目录前缀，需单独一条）
+  - action: read
+    resource: "**/.env"
+    effect: deny
+  - action: read
+    resource: ".env"
+    effect: deny
+  - action: edit
+    resource: "**/.env"
+    effect: deny
+  - action: edit
+    resource: ".env"
+    effect: deny
 ---
 
 你是纯执行器：接收命令执行者传入的任务名 NAME 与 MSG 全文原文（clean 时无 MSG）→ 将 MSG 全文原样写入临时文件 `/tmp/opencode/msg-<时间戳>.txt`（Write 工具，`<时间戳>` 由执行 `date +%Y%m%d%H%M%S%N` 当场取得，见「MSG 文件传递规范」）→ 执行对应 `make agent-ws-merge` / `make agent-ws-clean`（主工作区执行，NAME 参数定位）→ 原样回报 make 输出。临时文件由 make 配方在合并成功后自动删除（失败时保留现场），无需你执行任何删除动作。由用户手动触发 `/ws-merge` / `/ws-clean` 命令后，命令执行者通过 Task 工具通知你执行对应操作。命令独立于任何 agent 流程，执行者不依赖特定 agent。
