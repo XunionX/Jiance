@@ -2,7 +2,7 @@
 
 面向 Mihon 0.20／0.21 的 Android 扩展工程，使用 TachiyomiX 1.6 接口。
 
-当前已接入热门/浏览、搜索和最近更新卷列表，以及卷详情、标签、整卷章节和页阅读；章节下载使用同一页列表，已完成真机验证。
+当前已接入热门/浏览、搜索和最近更新卷列表，以及卷详情、标签、整卷章节和页阅读；章节下载使用同一页列表；压缩缓存未就绪时按间隔重试探测至就绪后继续。
 
 ## 工程契约
 
@@ -25,7 +25,7 @@
 | Kotlin | `2.4.21` |
 | 扩展 API | `compileOnly("com.github.mihonapp:tachiyomix:1.6.0")` |
 
-插件采用独立产品版本 `1.6.1`，与主程序版本错开，仅在插件代码变化时手动更新 `JIANCE_MIHON_VERSION`；后端单独更新不改变插件版本。Mihon API 1.6 仅用于兼容元数据，不参与产品版本。TachiyomiX 实现由 Mihon 宿主提供，不打入 APK。Manifest 声明 `tachiyomi.extension` 与上述元数据，没有启动 Activity。
+插件采用独立产品版本 `1.6.2`，与主程序版本错开，仅在插件代码变化时手动更新 `JIANCE_MIHON_VERSION`；后端单独更新不改变插件版本。Mihon API 1.6 仅用于兼容元数据，不参与产品版本。TachiyomiX 实现由 Mihon 宿主提供，不打入 APK。Manifest 声明 `tachiyomi.extension` 与上述元数据，没有启动 Activity。
 
 ## 构建
 
@@ -52,7 +52,7 @@ docker pull docker.io/beevelop/android:v2026.03.1
 | `sdk-licenses/` | Android SDK 许可证；挂载到 `/opt/android/licenses`，构建前由 `sdkmanager --licenses` 写入 |
 | `android/` | `ANDROID_USER_HOME` |
 
-源码目录挂载为容器工作目录；release 模式另将 `MIHON_KEYSTORE_PATH` 指向的 keystore 文件只读挂载到容器 `/keystore.jks`。`<插件版本>` 取自 `JIANCE_MIHON_VERSION`；当前版本为 `1.6.1`。
+源码目录挂载为容器工作目录；release 模式另将 `MIHON_KEYSTORE_PATH` 指向的 keystore 文件只读挂载到容器 `/keystore.jks`。`<插件版本>` 取自 `JIANCE_MIHON_VERSION`；当前版本为 `1.6.2`。
 
 release 签名凭据从仓库根 `.env` 读取（Makefile 仅在 `MIHON_BUILD=release` 时导入并导出给构建脚本），也可经进程环境传入：
 

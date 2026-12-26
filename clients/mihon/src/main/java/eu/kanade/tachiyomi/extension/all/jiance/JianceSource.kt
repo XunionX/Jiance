@@ -20,6 +20,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.delay
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -36,12 +37,14 @@ private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填
  * 能力：
  * - 提供热门/浏览、搜索与最近更新卷列表。
  * - 刷新卷详情、标签分类与单个整卷章节。
+ * - 生成页列表前确保卷压缩缓存就绪，未就绪时按间隔重试探测至就绪。
  * - 按章节 memo 生成 0 基页列表与图片地址。
  * - 保存并校验服务器地址。
  *
  * 契约：
  * - 地址保存于当前 Source 私有的 `source_<id>` SharedPreferences，键为 `server_address`。
  * - 一卷映射为一个漫画条目与一个整卷章节，业务卷 ID 由结构化 memo 携带。
+ * - 生成页列表前探测卷首页缓存：未就绪时按间隔重试探测至就绪，探测失败显式失败。
  * - 每页的 `url` 与 `imageUrl` 均使用 `<baseUrl>/api/volumes/<volumeId>/pages/<index>`。
  * - 空地址在内容操作时显式失败；WebView 地址只返回服务器根地址，不拼接不透明记录键。
  *
@@ -184,11 +187,16 @@ class JianceSource : HttpSource(), ConfigurableSource {
     /**
      * 按章节 memo 生成整卷页列表。
      *
-     * 空地址先提示配置服务器；页序为 0 基，每页的 `url` 与 `imageUrl` 使用同一图片地址。
+     * 空地址先提示配置服务器；生成前探测该卷首页缓存，未就绪时按间隔重试探测至就绪，探测失败显式失败。
+     * 页序为 0 基，每页的 `url` 与 `imageUrl` 使用同一图片地址。
      */
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val address = requireServerAddress()
         val identity = parseChapterIdentity(chapter.memo)
+        ensurePageCacheReady(
+            probe = { api.probePage(address, identity.volumeId) },
+            delayMs = { delay(it) },
+        )
         return (0 until identity.pageCount).map { index ->
             val imageUrl = "$address/api/volumes/${identity.volumeId}/pages/$index"
             Page(index, url = imageUrl, imageUrl = imageUrl)
