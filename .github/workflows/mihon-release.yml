@@ -91,7 +91,7 @@ jobs:
           MIHON_KEYSTORE_PASSWORD: ${{ secrets.MIHON_KEYSTORE_PASSWORD }}
           MIHON_KEY_ALIAS: ${{ secrets.MIHON_KEY_ALIAS }}
           MIHON_KEY_PASSWORD: ${{ secrets.MIHON_KEY_PASSWORD }}
-        run: make package mihon
+        run: make package mihon MIHON_BUILD=release
 
       - name: 上传打包产物
         uses: actions/upload-artifact@v4

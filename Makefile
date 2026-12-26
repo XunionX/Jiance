@@ -2,13 +2,18 @@ JIANCE_PORT ?= 8080
 
 -include .env
 
-# Mihon release 签名凭据：来自 .env 或进程环境；仅 package mihon 的 build.sh 进程获得，其余 recipe 不导出
+# Mihon 构建模式：debug（本地开发，默认）/ release（正式发版，需签名凭据）
+MIHON_BUILD ?= debug
+
+# Mihon release 签名凭据：来自 .env 或进程环境；仅 release 模式的 package mihon 传给 build.sh，其余 recipe 不导出
 unexport MIHON_KEYSTORE_PATH MIHON_KEYSTORE_PASSWORD MIHON_KEY_ALIAS MIHON_KEY_PASSWORD
 ifneq ($(filter mihon,$(MAKECMDGOALS)),)
+ifeq ($(MIHON_BUILD),release)
 package: export MIHON_KEYSTORE_PATH := $(MIHON_KEYSTORE_PATH)
 package: export MIHON_KEYSTORE_PASSWORD := $(MIHON_KEYSTORE_PASSWORD)
 package: export MIHON_KEY_ALIAS := $(MIHON_KEY_ALIAS)
 package: export MIHON_KEY_PASSWORD := $(MIHON_KEY_PASSWORD)
+endif
 endif
 
 # ---- 打包配置 ----
@@ -492,7 +497,7 @@ clean:
 
 package:
 ifneq ($(filter mihon,$(MAKECMDGOALS)),)
-	./clients/mihon/build.sh
+	./clients/mihon/build.sh $(MIHON_BUILD)
 else
 	@set -e; \
 	cleanup() { rm -rf $(PACKAGE_DIR)/_tmp; }; \

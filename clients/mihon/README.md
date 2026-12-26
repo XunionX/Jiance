@@ -37,7 +37,24 @@
 docker pull docker.io/beevelop/android:v2026.03.1
 ```
 
-构建产物使用 release keystore 签名。签名凭据从仓库根 `.env` 读取（Makefile 导入并导出给构建脚本），也可经进程环境传入：
+在任务工作区根目录执行，按模式区分：
+
+| 模式 | 命令 | 签名 | 产物 |
+|---|---|---|---|
+| 本地开发（默认） | `make package mihon` | Android debug 签名，无需凭据 | `clients/mihon/build/outputs/apk/debug/jiance-mihon-debug.apk` |
+| 正式发版 | `make package mihon MIHON_BUILD=release` | release keystore | `release/mihon/jiance-mihon-<插件版本>.apk` |
+
+两种模式都只构建 Mihon（不编译或打包主程序），先运行单元测试再构建对应 APK。Gradle 缓存、Gradle 发行包与 Android 许可证持久化在任务工作区的 `.agent-workspace/mihon-build/`：
+
+| 目录 | 用途 |
+|---|---|
+| `gradle/` | Gradle 用户目录、依赖与 Wrapper 发行包缓存 |
+| `sdk-licenses/` | Android SDK 许可证；挂载到 `/opt/android/licenses`，构建前由 `sdkmanager --licenses` 写入 |
+| `android/` | `ANDROID_USER_HOME` |
+
+源码目录挂载为容器工作目录；release 模式另将 `MIHON_KEYSTORE_PATH` 指向的 keystore 文件只读挂载到容器 `/keystore.jks`。`<插件版本>` 取自 `JIANCE_MIHON_VERSION`；当前版本为 `1.6.1`。
+
+release 签名凭据从仓库根 `.env` 读取（Makefile 仅在 `MIHON_BUILD=release` 时导入并导出给构建脚本），也可经进程环境传入：
 
 | 变量 | 含义 |
 |---|---|
@@ -54,29 +71,7 @@ keytool -genkeypair -keystore /path/to/jiance-mihon-release.jks -alias jiance-mi
 
 命令会提示设置 keystore 密码（对应 `MIHON_KEYSTORE_PASSWORD`）与密钥密码（对应 `MIHON_KEY_PASSWORD`）；`-alias` 的值对应 `MIHON_KEY_ALIAS`。
 
-缺少任一变量或 keystore 文件不存在时，脚本打印缺失的变量名或路径并退出，不产出 APK。
-
-在任务工作区根目录执行：
-
-```sh
-make package mihon
-```
-
-该命令只构建 Mihon，不会编译或打包主程序；Mihon 构建先运行单元测试，再构建 release 签名 APK。Gradle 缓存、Gradle 发行包与 Android 许可证持久化在任务工作区的 `.agent-workspace/mihon-build/`：
-
-| 目录 | 用途 |
-|---|---|
-| `gradle/` | Gradle 用户目录、依赖与 Wrapper 发行包缓存 |
-| `sdk-licenses/` | Android SDK 许可证；挂载到 `/opt/android/licenses`，构建前由 `sdkmanager --licenses` 写入 |
-| `android/` | `ANDROID_USER_HOME` |
-
-源码目录挂载为容器工作目录，`MIHON_KEYSTORE_PATH` 指向的 keystore 文件只读挂载到容器 `/keystore.jks`。构建成功后，脚本在任务工作区根目录创建 `release/mihon/`，将签名后的 release APK 复制为：
-
-```text
-release/mihon/jiance-mihon-<plugin-version>.apk
-```
-
-`<plugin-version>` 取自 `JIANCE_MIHON_VERSION`；当前版本为 `1.6.1`。
+release 模式下缺少任一变量或 keystore 文件不存在时，脚本打印缺失的变量名或路径并退出，不产出 APK。构建成功后脚本在任务工作区根目录创建 `release/mihon/` 并复制 APK。
 
 镜像缺失时脚本会给出拉取提示并退出。
 
@@ -101,7 +96,7 @@ Mihon 扩展走独立发布链路：推送 tag `mihon-v<版本>` 触发 `.github
 |---|---|
 | `src/main/` | Manifest、资源、Jiance Source 与 SourceFactory |
 | `gradle/` | 版本目录与 Gradle Wrapper |
-| `build.sh` | Podman 隔离构建入口 |
+| `build.sh` | Docker 隔离构建入口（默认 debug，`release` 参数构建签名包） |
 | `build/` | 本地构建产物，不入库 |
 
 工程产物与本地签名由 `.gitignore` 隔离。

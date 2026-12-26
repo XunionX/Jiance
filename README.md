@@ -97,10 +97,11 @@ Mihon 扩展单独构建（不编译主程序）：
 
 ```sh
 docker pull docker.io/beevelop/android:v2026.03.1
-make package mihon
+make package mihon                    # 本地开发：debug 签名
+make package mihon MIHON_BUILD=release  # 正式发版：release 证书签名
 ```
 
-产物为 `release/mihon/jiance-mihon-<插件版本>.apk`，详见 `clients/mihon/README.md`。
+debug 产物为 `clients/mihon/build/outputs/apk/debug/jiance-mihon-debug.apk`，release 产物为 `release/mihon/jiance-mihon-<插件版本>.apk`，详见 `clients/mihon/README.md`。
 
 ### 4. 容器化运行与测试
 
