@@ -1,0 +1,134 @@
+/**
+ * Copyright 2026 Arayuz
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.viewer {
+  position: fixed;
+  /* 与侧栏任务按钮顶部对齐：侧栏上边距 + 监控按钮高度 + 前序 4px 间距（三个） */
+  top: calc(var(--sidebar-top-margin) + var(--sidebar-cell-size) + 12px);
+  right: var(--sidebar-width);
+  width: 340px;
+  height: 340px;
+  max-width: calc(100vw - var(--sidebar-width));
+  max-height: calc(100vh - var(--sidebar-top-margin));
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-secondary);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: var(--z-chrome);
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+}
+
+.empty {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  text-align: center;
+  padding: 16px 0;
+}
+
+.items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--cover-border-radius);
+  padding: 8px 10px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-primary);
+}
+
+.itemMain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.taskType {
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.taskId {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+}
+
+.progressTrack {
+  width: 72px;
+  flex-shrink: 0;
+  height: 6px;
+  background: var(--color-bg-hover);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.progressFill {
+  height: 100%;
+  border-radius: 3px;
+}
+
+.item[data-status='running'] .progressFill {
+  background-color: var(--color-accent);
+}
+
+.item[data-status='succeeded'] .progressFill {
+  background-color: #4caf50;
+}
+
+.item[data-status='failed'] .progressFill {
+  background-color: #e05050;
+}
+
+.item[data-status='created'] .progressFill,
+.item[data-status='pending'] .progressFill {
+  background-color: var(--color-text-secondary);
+}
+
+.percent {
+  color: var(--color-text-secondary);
+  min-width: 36px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.itemMeta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--color-text-secondary);
+}
+
+.tag {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.failure {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

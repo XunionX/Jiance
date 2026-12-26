@@ -284,7 +284,13 @@ impl CompressionCacheService {
                     tags,
                     details: None,
                 },
-                async move |_, signal| service.decompress(&volume_owned, signal).await,
+                async move |shared_task, signal| {
+                    let result = service.decompress(&volume_owned, signal).await;
+                    if result.is_ok() {
+                        shared_task.lock().unwrap().progress = 1.0;
+                    }
+                    result
+                },
             )
             .map_err(|err| TaskErrorInfo::internal(format!("创建卷 {} 的解压任务失败：{}", volume.id, err)))?;
 

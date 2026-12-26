@@ -1078,6 +1078,33 @@ test.describe('Volume Thumbnail Cache & Params', () => {
   });
 
   /**
+   * 正常 - 请求动画 WebP 页缩略图应该成功且不把卷标记为失败
+   * 场景：共享动图卷 zzz_anim_test 第 2 页为动画 WebP（1×1、2 帧红/蓝）；清该页缓存缩略图后请求该页缩略图
+   * 预期：200、content-type 为 image/jpeg、正文非空；随后单卷 GET 200 且卷列表中该卷 failed=false
+   * 覆盖：动画 WebP 首帧缩略图生成与失败落位语义（docs/卷管理.md 失败分层 / 缩略图）
+   */
+  test('正常 - 请求动画 WebP 页缩略图应该成功且不把卷标记为失败', async ({ request }) => {
+    const vol = await resolveSharedVolume(request, 'zzz_anim_test');
+    const id = vol.row.id;
+    fs.rmSync(thumbFileOf(id, 1), { force: true });
+
+    const thumb = await request.get(`${BASE_URL}/api/volumes/${id}/thumbnails/1`);
+    expect(thumb.status(), '动画 WebP 页缩略图应解码成功').toBe(200);
+    expect(thumb.headers()['content-type']).toBe('image/jpeg');
+    expect((await thumb.body()).length, '缩略图正文应非空').toBeGreaterThan(0);
+
+    const detail = await request.get(`${BASE_URL}/api/volumes/${id}`);
+    expect(detail.status(), '缩略图生成后卷应仍可打开').toBe(200);
+    const list = await request.post(`${BASE_URL}/api/volumes`, { data: { per_page: 200 } });
+    expect(list.ok()).toBeTruthy();
+    const row = ((await list.json()).items as Array<{ id: number; failed: boolean }>).find(
+      (v) => v.id === id,
+    );
+    expect(row, '列表应包含 zzz_anim_test').toBeDefined();
+    expect(row!.failed, '动画 WebP 缩略图成功不应把卷标记为失败').toBe(false);
+  });
+
+  /**
    * 正常 - 失败卷缩略图 在磁盘已有旧缩略图时应该返回旧图
    * 场景：私有根内 2 页 folder 卷先为第 0 页生成缩略图（卷此时正常），随后原地写坏第 2 页并请求
    *       第 2 页缩略图（解码失败 → 卷落位失败、该页无缓存）

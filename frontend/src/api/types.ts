@@ -150,7 +150,7 @@ export interface ScanResult {
   removed: number;
 }
 
-export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+export type TaskStatus = 'created' | 'pending' | 'running' | 'succeeded' | 'failed';
 
 export interface Task {
   task_id: string;
@@ -159,6 +159,8 @@ export interface Task {
   /** 任务进度，范围 0..1。 */
   progress: number;
   failure_reason: string | null;
+  /** 标签；创建时确定，之后只读。 */
+  tags: Record<string, string>;
   details: Record<string, unknown> | null;
 }
 
@@ -166,6 +168,7 @@ export interface Task {
 export interface TaskListQuery {
   task_type?: string;
   statuses?: TaskStatus[];
+  tags?: Record<string, string>;
 }
 
 /** 固定选项接口（`GET /label-types` / `/volume-kinds` / `/scan-modes`）的单个选项。 */

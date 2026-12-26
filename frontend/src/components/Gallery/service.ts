@@ -7,8 +7,8 @@
  * 画廊模块的设置声明、设置运行态、分页状态与显示模式注册表。
  *
  * 能力：
- * - 画廊设置字段声明：显示模式、排序、悬停延迟、预览缩略图数
- * - 四项设置的订阅式读取入口 `useGallerySettings()`
+ * - 画廊设置字段声明：显示模式、排序、预览缩略图数
+ * - 三项设置的订阅式读取入口 `useGallerySettings()`
  * - 显示模式与排序的写入口 `setDisplayMode()` / `setSortBy()`
  * - 显示模式注册表：一份按登记顺序排列的模式声明列表（唯一一份来源），提供登记、按 id 查询、
  *   按当前值查询、按顺序枚举
@@ -23,8 +23,8 @@
  * - 画廊状态的订阅式读取入口 `useGallery()`：画廊状态即分页、过滤条件与选中卷
  *
  * 契约：
- * - 运行态是四项设置对外的唯一读取来源：显示模式为模式标识字符串、排序取 `GallerySortKey`、
- *   悬停延迟为毫秒数值、预览缩略图数为条数
+ * - 运行态是三项设置对外的唯一读取来源：显示模式为模式标识字符串、排序取 `GallerySortKey`、
+ *   预览缩略图数为条数
  * - 显示模式没有内置默认值：默认取注册列表第一个模式的标识，注册列表为空即空字符串；
  *   首个模式登记时若显示模式当前值为空，把该模式设为当前值（运行态与持久化一并写入）
  * - `display_mode` 字段不声明选项：需要选项的一方经 `listDisplayModes()` 自行映射
@@ -32,9 +32,8 @@
  * - 初始运行态由本模块初始化时用句柄 `list()` 读一次填入
  * - 显示模式与排序（不进设置页）由本模块写入口驱动：先改运行态，再经句柄
  *   `gallerySettings.set(key, value)` 落持久化；经句柄写入不触发更新回调
- * - 悬停延迟与预览缩略图数（`visible: true`，进设置页）不设写入口：值变化时本模块
- *   更新回调被调用一次，回调只携带这两项中本次真正变化的字段，本模块按出现的字段更新
- *   运行态、未出现的字段保持原值；显示模式与排序不经更新回调更新
+ * - 预览缩略图数（`visible: true`，进设置页）不设写入口：值变化时本模块更新回调被调用
+ *   一次，回调只携带该项，本模块按出现的字段更新运行态；显示模式与排序不经更新回调更新
  * - 过滤三项与选中卷持久化到 localStorage（键 `STORAGE_KEYS.library`）；当前页码不直接
  *   持久化，而是经持久化的 `selectedVolumeId` 在下次 `refreshGallery()` 时通过
  *   `getPageIndex` 间接恢复（失败回退第 0 页）
@@ -105,8 +104,6 @@ export interface GallerySettingsState {
   displayMode: string;
   /** 排序键 */
   sortBy: GallerySortKey;
-  /** 悬停延迟（毫秒） */
-  hoverDelay: number;
   /** 预览缩略图数 */
   hoverPreviewCount: number;
 }
@@ -114,7 +111,6 @@ export interface GallerySettingsState {
 const useGallerySettingsStore = create<GallerySettingsState>(() => ({
   displayMode: displayModes[0]?.id ?? '',
   sortBy: GallerySortKey.Mtime,
-  hoverDelay: 2000,
   hoverPreviewCount: 5,
 }));
 
@@ -148,16 +144,6 @@ export const gallerySettings = declareSettingsModule({
       options: SORT_OPTIONS,
     },
     {
-      key: 'hover_delay',
-      label: '悬停延迟（毫秒）',
-      type: 'number',
-      default: '2000',
-      storage: 'local',
-      visible: true,
-      min: 500,
-      max: 5000,
-    },
-    {
       key: 'hover_preview_count',
       label: '预览缩略图数',
       type: 'number',
@@ -170,16 +156,14 @@ export const gallerySettings = declareSettingsModule({
   ],
   update(changes) {
     const current = useGallerySettingsStore.getState();
-    const hoverDelay =
-      changes.hover_delay === undefined ? current.hoverDelay : Number(changes.hover_delay);
     const hoverPreviewCount =
       changes.hover_preview_count === undefined
         ? current.hoverPreviewCount
         : Number(changes.hover_preview_count);
-    if (hoverDelay === current.hoverDelay && hoverPreviewCount === current.hoverPreviewCount) {
+    if (hoverPreviewCount === current.hoverPreviewCount) {
       return;
     }
-    useGallerySettingsStore.setState({ hoverDelay, hoverPreviewCount });
+    useGallerySettingsStore.setState({ hoverPreviewCount });
   },
 });
 
@@ -188,7 +172,6 @@ const initialValues = gallerySettings.list();
 useGallerySettingsStore.setState({
   displayMode: initialValues.display_mode,
   sortBy: initialValues.sort_by as GallerySortKey,
-  hoverDelay: Number(initialValues.hover_delay),
   hoverPreviewCount: Number(initialValues.hover_preview_count),
 });
 
@@ -214,7 +197,7 @@ export function listSortOptions(): { value: string; label: string }[] {
   return SORT_OPTIONS.map(({ value, label }) => ({ value, label }));
 }
 
-/** 画廊四项设置的当前值（订阅式读取，值变化时触发重渲染）。 */
+/** 画廊三项设置的当前值（订阅式读取，值变化时触发重渲染）。 */
 export function useGallerySettings(): GallerySettingsState {
   return useGallerySettingsStore();
 }

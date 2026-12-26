@@ -37,6 +37,7 @@ export { ResetIcon } from './ResetIcon';
 export { ScanIcon } from './ScanIcon';
 export { SettingsIcon } from './SettingsIcon';
 export { TagIcon } from './TagIcon';
+export { TaskIcon } from './TaskIcon';
 export { ThumbnailIcon } from './ThumbnailIcon';
 export { ToolbarIcon } from './ToolbarIcon';
 export { TranslateIcon } from './TranslateIcon';

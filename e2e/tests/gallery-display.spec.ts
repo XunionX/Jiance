@@ -23,7 +23,6 @@ import {
   cleanupPrivateRoot,
   resolveSharedVolume,
   pickSharedVolume,
-  seedSettings,
   seedProgress,
   BASE_URL,
   type APIRequestContext,
@@ -68,11 +67,6 @@ test.describe('Card Preview Hover', () => {
     const cards = page.locator('[data-testid="volume-card"]');
     await cards.first().waitFor({ timeout: 10000 });
 
-    await seedSettings(page, { 'gallery.hover_delay': '500' });
-    await page.reload();
-    await page.waitForLoadState('networkidle');
-    await cards.first().waitFor({ timeout: 10000 });
-
     const firstCard = await cards.first().boundingBox();
     expect(firstCard).not.toBeNull();
     const cardCenter = {
@@ -100,7 +94,15 @@ test.describe('Card Preview Hover', () => {
     expect(posAfter!.x).toBe(posBefore!.x);
     expect(posAfter!.y).toBe(posBefore!.y);
 
-    await page.mouse.move(200, 600);
+    // 逃离点：取全部卡片底部之下、视口内空白点——硬编码坐标会随数据规模落到某张卡片上
+    const escape = await page.evaluate(() => {
+      const rects = Array.from(document.querySelectorAll('[data-testid="volume-card"]')).map((el) =>
+        el.getBoundingClientRect(),
+      );
+      const bottom = rects.length > 0 ? Math.max(...rects.map((r) => r.bottom)) : 0;
+      return { x: 8, y: Math.min(bottom + 24, window.innerHeight - 8) };
+    });
+    await page.mouse.move(escape.x, escape.y);
 
     await page.mouse.move(1240, 100);
     await expect(popup).not.toBeVisible({ timeout: 2000 });
@@ -108,7 +110,7 @@ test.describe('Card Preview Hover', () => {
 
   /**
    * 异常 - 快速划过卡片时不应打开浮窗
-   * 场景：鼠标快速从一张卡片移动到另一张卡片，停留时间短于 hover_delay
+   * 场景：鼠标快速从一张卡片移动到另一张卡片，停留时间短于预览打开延迟
    * 预期：浮窗不会打开
    * 覆盖：hover 计时器在切换目标时被正确取消
    */
@@ -117,11 +119,6 @@ test.describe('Card Preview Hover', () => {
     await page.waitForLoadState('networkidle');
 
     const cards = page.locator('[data-testid="volume-card"]');
-    await cards.first().waitFor({ timeout: 10000 });
-
-    await seedSettings(page, { 'gallery.hover_delay': '1000' });
-    await page.reload();
-    await page.waitForLoadState('networkidle');
     await cards.first().waitFor({ timeout: 10000 });
 
     const firstCard = await cards.first().boundingBox();
@@ -196,12 +193,9 @@ test.describe('Card Preview Label Detail', () => {
     return detail.labels;
   }
 
-  /** 预置较短 hover 延迟后重载，使浮窗在用例内快速打开。 */
-  async function loadWithShortHover(page: import('@playwright/test').Page) {
+  /** 打开画廊页并等待加载完成。 */
+  async function loadGallery(page: import('@playwright/test').Page) {
     await page.goto('/');
-    await page.waitForLoadState('networkidle');
-    await seedSettings(page, { 'gallery.hover_delay': '250' });
-    await page.reload();
     await page.waitForLoadState('networkidle');
   }
 
@@ -245,7 +239,7 @@ test.describe('Card Preview Label Detail', () => {
     const expectedNames = expected.map((l) => l.name).sort();
     expect(expectedNames.length, '前置：volA 应带至少两个标签').toBeGreaterThan(1);
 
-    await loadWithShortHover(page);
+    await loadGallery(page);
     const texts = await previewLabelTexts(await openPreviewFor(page, volA.id));
 
     expect(texts.length, '浮窗标签数量应与单卷详情一致').toBe(expected.length);
@@ -273,7 +267,7 @@ test.describe('Card Preview Label Detail', () => {
       expect(after.some((l) => l.id === pathLabel!.id), '读路径应过滤掉禁用标签').toBe(false);
       const expectedNames = after.map((l) => l.name).sort();
 
-      await loadWithShortHover(page);
+      await loadGallery(page);
       const texts = await previewLabelTexts(await openPreviewFor(page, volA.id));
 
       expect([...texts].sort(), '浮窗标签应与过滤后的单卷详情一致').toEqual(expectedNames);
@@ -291,7 +285,7 @@ test.describe('Card Preview Label Detail', () => {
    * 说明：稳定构造「请求在途瞬间切换」的竞态在 e2e 中时序脆弱，按约定降级为「切到另一卷后浮窗标签属于新卷」验证信号链结果。
    */
   test('正常 - 切换卡片后浮窗标签应属于新卷且无旧卷串扰', async ({ page, request }) => {
-    await loadWithShortHover(page);
+    await loadGallery(page);
 
     const popupA = await openPreviewFor(page, volA.id);
     const aTexts = await previewLabelTexts(popupA);
@@ -335,7 +329,7 @@ test.describe('Card Preview Label Detail', () => {
     const detail = await detailLabels(request, volA.id);
     expect(detail.length, '单卷详情应带标签').toBeGreaterThan(0);
 
-    await loadWithShortHover(page);
+    await loadGallery(page);
     const texts = await previewLabelTexts(await openPreviewFor(page, volA.id));
 
     expect(texts.length, '浮窗标签数量应与单卷详情一致').toBe(detail.length);

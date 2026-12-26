@@ -364,7 +364,8 @@ test.describe('卷导航浮窗', () => {
   /**
    * 正常 - 鼠标移到左边缘触发浮窗后用键盘选择并跳转
    * 场景：阅读器中鼠标移到左边缘触发浮窗，选下一卷后 Enter 跳转
-   * 预期：URL 变化，浮窗消失
+   * 预期：URL 变化，浮窗保持可见
+   * 覆盖：确认切换后浮窗保持显示（关闭只来自 Esc 或指针离开）
    */
   test('正常 - 鼠标移到左边缘触发浮窗后应能用键盘选择并跳转', async ({ page }) => {
     await openFirstVolume(page, { waitPagerLabel: false });
@@ -393,7 +394,7 @@ test.describe('卷导航浮窗', () => {
       if (afterId !== beforeId) {
         await page.keyboard.press('Enter');
         await expect(page).not.toHaveURL(currentUrl);
-        await expect(page.locator('[data-testid="volume-navigator"]')).not.toBeVisible({ timeout: 1000 });
+        await expect(page.locator('[data-testid="volume-navigator"]')).toBeVisible({ timeout: 3000 });
       }
     }
     // fixtures 有 ≥2 卷，否则跳过
@@ -452,7 +453,8 @@ test.describe('卷导航浮窗', () => {
   /**
    * 正常 - 鼠标点击卡片直接跳转
    * 场景：触发浮窗，点击非选中卡片
-   * 预期：跳转到目标卷
+   * 预期：跳转到目标卷，浮窗保持可见
+   * 覆盖：点击确认切换后浮窗保持显示
    */
   test('正常 - 点击浮窗卡片应直接跳转到目标卷', async ({ page }) => {
     await openFirstVolume(page);
@@ -468,16 +470,18 @@ test.describe('卷导航浮窗', () => {
     if (count > 0) {
       await cards.first().click();
       await expect(page).not.toHaveURL(currentUrl);
+      await expect(page.locator('[data-testid="volume-navigator"]')).toBeVisible({ timeout: 3000 });
     }
     // fixtures 有 ≥2 卷，否则跳过
   });
 
   /**
-   * 正常 - Enter 在当前卷时仅关闭浮窗不跳转
+   * 正常 - Enter 在当前卷时不跳转且浮窗保持显示
    * 场景：触发浮窗，当前卷已被选中，直接按 Enter
-   * 预期：浮窗关闭，URL 不变
+   * 预期：浮窗保持显示，URL 不变
+   * 覆盖：确认当前卷不关闭浮窗（不设显式关闭）
    */
-  test('正常 - 选中当前卷时按 Enter 应仅关闭浮窗不跳转', async ({ page }) => {
+  test('正常 - 选中当前卷时按 Enter 应不跳转且浮窗保持显示', async ({ page }) => {
     await openFirstVolume(page);
     const currentUrl = page.url();
 
@@ -491,9 +495,51 @@ test.describe('卷导航浮窗', () => {
     // Enter（当前卷已被选中）
     await page.keyboard.press('Enter');
 
-    // 浮窗关闭，URL 不变
-    await expect(page.locator('[data-testid="volume-navigator"]')).not.toBeVisible({ timeout: 1000 });
+    // 浮窗保持显示，URL 不变
+    await expect(page.locator('[data-testid="volume-navigator"]')).toBeVisible();
     await expect(page).toHaveURL(currentUrl);
+  });
+
+  /**
+   * 正常 - 确认切换到相邻卷后浮窗应保持显示并以新当前卷为锚
+   * 场景：触发浮窗，选相邻卷后 Enter 切换到目标卷
+   * 预期：URL 变为目标卷，浮窗仍可见，选中卡片的 data-volume-id 为目标卷 id
+   * 覆盖：确认切换后浮窗保持显示；浮窗以新的当前卷为锚重新取数并定位选中项
+   */
+  test('正常 - 确认切换到相邻卷后浮窗应保持显示并以新当前卷为锚', async ({ page }) => {
+    await openFirstVolume(page);
+    const currentUrl = page.url();
+
+    // 触发浮窗并等待数据就绪
+    await page.mouse.move(0, 300);
+    const navigator = page.locator('[data-testid="volume-navigator"]');
+    await expect(navigator).toBeVisible({ timeout: 3000 });
+    const selected = navigator.locator('[data-testid="navigator-card-selected"]');
+    await expect(selected).toBeVisible({ timeout: 5000 });
+    const beforeId = await selected.getAttribute('data-volume-id');
+
+    // 选到相邻卷：先试 ArrowUp，未变化则 ArrowDown（首卷在排序头的情况）
+    await page.keyboard.press('ArrowUp');
+    await page.waitForTimeout(200);
+    let targetId = await selected.getAttribute('data-volume-id');
+    if (targetId === beforeId) {
+      await page.keyboard.press('ArrowDown');
+      await page.waitForTimeout(200);
+      targetId = await selected.getAttribute('data-volume-id');
+    }
+    expect(targetId, '应能选到相邻卷').not.toBe(beforeId);
+    expect(targetId).toBeTruthy();
+
+    await page.keyboard.press('Enter');
+
+    await expect(page).not.toHaveURL(currentUrl);
+    await expect(page).toHaveURL(new RegExp(`/read/${targetId}$`));
+    await expect(navigator).toBeVisible();
+    await expect(navigator.locator('[data-testid="navigator-card-selected"]')).toHaveAttribute(
+      'data-volume-id',
+      String(targetId),
+      { timeout: 5000 },
+    );
   });
 
   /**
@@ -526,6 +572,51 @@ test.describe('卷导航浮窗', () => {
     await page.waitForTimeout(100);
     const afterUp = await page.locator('[data-testid="navigator-card-selected"]').getAttribute('data-volume-id');
     expect(afterUp).toBe(finalId);
+  });
+
+  /**
+   * 正常 - 卷导航打开时方向键按一次只移动一个卷
+   * 场景：浮窗打开数据就绪后按一次方向键，再反向按一次
+   * 预期：选中卡恰好移动到相邻卷（不能跨 2 格），反向按键回到原卷
+   * 覆盖：方向键移动选中项一步（docs/阅读器.md 第 5 章「窗口内容与选中移动」）；
+   *       一次原始输入只派发给最高优先级订阅者（卷导航打开时由浮窗消费）
+   */
+  test('正常 - 卷导航打开时方向键按一次只移动一个卷', async ({ page }) => {
+    await openFirstVolume(page);
+
+    // 触发浮窗并等待数据就绪
+    await page.mouse.move(0, 300);
+    const navigator = page.locator('[data-testid="volume-navigator"]');
+    await expect(navigator).toBeVisible({ timeout: 3000 });
+    const selected = navigator.locator('[data-testid="navigator-card-selected"]');
+    await expect(selected).toBeVisible({ timeout: 5000 });
+
+    // 按键前快照：非空卡片 data-volume-id 按 DOM 顺序 + 当前选中项下标
+    const cardLocator = navigator.locator(
+      '[data-testid="navigator-card"], [data-testid="navigator-card-selected"]',
+    );
+    const ids = await cardLocator.evaluateAll((els) =>
+      els.map((el) => el.getAttribute('data-volume-id') ?? ''),
+    );
+    const beforeId = await selected.getAttribute('data-volume-id');
+    expect(beforeId).toBeTruthy();
+    const idx = ids.indexOf(beforeId!);
+    expect(idx, '选中卡应在可见卡片快照内').toBeGreaterThanOrEqual(0);
+
+    if (idx + 1 < ids.length) {
+      // 向下按一次：选中应移到紧邻的下一张卡（不能跳到 idx + 2）
+      await page.keyboard.press('ArrowDown');
+      await expect(selected).toHaveAttribute('data-volume-id', ids[idx + 1]!, { timeout: 2000 });
+      // 反向按一次：回到原卷
+      await page.keyboard.press('ArrowUp');
+      await expect(selected).toHaveAttribute('data-volume-id', beforeId!, { timeout: 2000 });
+    } else {
+      // 已在可见末尾：向上按一次应按到相邻的上一张卡
+      await page.keyboard.press('ArrowUp');
+      await expect(selected).toHaveAttribute('data-volume-id', ids[idx - 1]!, { timeout: 2000 });
+      await page.keyboard.press('ArrowDown');
+      await expect(selected).toHaveAttribute('data-volume-id', beforeId!, { timeout: 2000 });
+    }
   });
 
   /**

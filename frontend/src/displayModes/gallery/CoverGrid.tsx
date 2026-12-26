@@ -44,6 +44,7 @@ import {
 } from '@/components/Gallery/service';
 import { CardPreview } from './CardPreview';
 import type { LabelItem, VolumeInfo } from '@/api/types';
+import { useHoverVisibility } from '@/lib/hoverVisibility';
 import styles from './CoverGrid.module.css';
 
 // 网格单元间距与内边距（CSS 像素）
@@ -63,8 +64,8 @@ const MIN_COVER_H_PHYS = Math.floor(MIN_COVER_W_PHYS * 4 / 3);
 const PAGE_SIZE_MAX = 200;
 // 容器尺寸 / DPR 变化到每页条数重算的防抖间隔（毫秒）
 const LAYOUT_DEBOUNCE_MS = 200;
-// 悬停预览缩略图地址闭包的空实现：预览开关只判悬停卷，缩略图闭包仅是数据；
-// 悬停卷始终与闭包同时写入，此处仅供类型收窄兜底（不可渲染到页面）
+// 悬停预览缩略图地址闭包的空实现：缩略图闭包仅是数据；预览数据始终随闭包同时写入，
+// 此处仅供类型收窄兜底（不可渲染到页面）
 const NO_THUMBNAIL = () => TRANSPARENT_IMG;
 
 /** 封面网格布局元数据：网格容量与对应列数 / 行数 / 封面尺寸（CSS 像素）。
@@ -253,6 +254,14 @@ export function CoverGrid({ selectedVolumeId, onSelectVolume, onOpenVolume }: Ga
     useGallery.getState().refreshGallery();
   }, [layout]);
 
+  const {
+    visible: previewVisible,
+    anchorProps: previewAnchorProps,
+    panelProps: previewPanelProps,
+    hide: hidePreview,
+  } = useHoverVisibility({ openDelayMs: 500, closeDelayMs: 50 });
+  const [hoveredVolId, setHoveredVolId] = useState<number | null>(null);
+
   const [previewVolId, setPreviewVolId] = useState<number | null>(null);
   const [previewThumbnail, setPreviewThumbnail] = useState<((num: number) => string) | null>(null);
   const [previewLabels, setPreviewLabels] = useState<LabelItem[]>([]);
@@ -264,24 +273,12 @@ export function CoverGrid({ selectedVolumeId, onSelectVolume, onOpenVolume }: Ga
   const [tipVisible, setTipVisible] = useState(false);
   const tipTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
-  const openTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const closeTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  // 悬浮详情请求：发起新请求前 / 停止预览时中止在途请求，避免旧响应覆盖当前预览
-  const fetchAcRef = useRef<AbortController | null>(null);
   const popupRef = useRef<HTMLDivElement>(null);
-  const hoverRef = useRef<{ volId: number | null; overPopup: boolean }>({ volId: null, overPopup: false });
   const lastMousePosRef = useRef({ x: 0, y: 0 });
-  const previewVolIdRef = useRef(previewVolId);
 
-  useEffect(() => {
-    previewVolIdRef.current = previewVolId;
-  }, [previewVolId]);
-
-  const { hoverDelay, hoverPreviewCount } = useGallerySettings();
+  const { hoverPreviewCount } = useGallerySettings();
 
   const clearPreview = useCallback(() => {
-    fetchAcRef.current?.abort();
-    fetchAcRef.current = null;
     setPreviewVolId(null);
     setPreviewThumbnail(null);
     setPreviewLabels([]);
@@ -303,76 +300,50 @@ export function CoverGrid({ selectedVolumeId, onSelectVolume, onOpenVolume }: Ga
 
   useEffect(() => {
     return () => {
-      clearTimeout(openTimerRef.current);
-      clearTimeout(closeTimerRef.current);
       if (tipTimerRef.current) clearTimeout(tipTimerRef.current);
-      fetchAcRef.current?.abort();
     };
   }, []);
 
+  // 悬浮窗是详情视图：标签 / 页数 / 失败标记 / 缩略图地址均由单卷详情的返回生成，
+  // 不消费列表概览数据；请求被中止或失败时不弹预览
+  useEffect(() => {
+    if (!previewVisible || hoveredVolId === null) {
+      // 预览隐藏（渲染条件以 previewVisible 同步生效）后清空预览数据
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      clearPreview();
+      return;
+    }
+    const ac = new AbortController();
+    api.volumes.get(hoveredVolId, ac.signal)
+      .then((info) => {
+        setPreviewMousePos(lastMousePosRef.current);
+        setPreviewLabels(info.labels);
+        setPreviewPageCount(info.page_count);
+        setPreviewFailed(info.failed);
+        setPreviewThumbnail(() => (num: number) => api.volumes.getThumbnailUrl(info.id, num));
+        setPreviewVolId(info.id);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      });
+    return () => ac.abort();
+  }, [previewVisible, hoveredVolId, clearPreview]);
+
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      const cardEl = target.closest('[data-testid="volume-card"]') as HTMLElement | null;
-      const volId = cardEl ? Number(cardEl.dataset.volId) : null;
-      const overPopup = popupRef.current?.contains(target) ?? false;
-
       lastMousePosRef.current = { x: e.clientX, y: e.clientY };
-      hoverRef.current = { volId, overPopup };
-
-      const currentPreview = previewVolIdRef.current;
-
-      if (volId !== null || overPopup) {
-        clearTimeout(closeTimerRef.current);
-
-        if (volId !== null && volId !== currentPreview) {
-          if (currentPreview !== null) {
-            clearPreview();
-          }
-          clearTimeout(openTimerRef.current);
-          openTimerRef.current = setTimeout(() => {
-            if (hoverRef.current.volId !== volId || hoverRef.current.overPopup) return;
-            if (previewVolIdRef.current === volId) return;
-
-            // 悬浮窗是详情视图：标签 / 页数 / 失败标记 / 缩略图地址均由单卷详情的返回生成，
-            // 不消费列表概览数据；请求被中止或失败时不弹预览
-            fetchAcRef.current?.abort();
-            const ac = new AbortController();
-            fetchAcRef.current = ac;
-
-            api.volumes.get(volId, ac.signal)
-              .then((info) => {
-                setPreviewMousePos(lastMousePosRef.current);
-                setPreviewLabels(info.labels);
-                setPreviewPageCount(info.page_count);
-                setPreviewFailed(info.failed);
-                setPreviewThumbnail(() => (num: number) => api.volumes.getThumbnailUrl(info.id, num));
-                setPreviewVolId(volId);
-              })
-              .catch((err: unknown) => {
-                if (err instanceof DOMException && err.name === 'AbortError') return;
-              });
-          }, hoverDelay);
-        }
-      } else {
-        clearTimeout(openTimerRef.current);
-        closeTimerRef.current = setTimeout(() => {
-          clearPreview();
-        }, 50);
-      }
     };
-
     document.addEventListener('mousemove', handleMouseMove);
     return () => document.removeEventListener('mousemove', handleMouseMove);
-  }, [hoverDelay, clearPreview]);
+  }, []);
 
   const handleLabelClick = useCallback((labelId: number) => {
     const st = useGallery.getState();
     if (!st.filterLabels.includes(labelId)) {
       st.setFilterLabels([...st.filterLabels, labelId]);
     }
-    clearPreview();
-  }, [clearPreview]);
+    hidePreview();
+  }, [hidePreview]);
 
   // 布局元数据与容量同源（来自本组件容量求解）：满页按容量行列渲染，不足容量的
   // 末页沿用同一列数与卡片尺寸、剩余格子留空；布局未就绪时用 FALLBACK_LAYOUT
@@ -406,6 +377,11 @@ export function CoverGrid({ selectedVolumeId, onSelectVolume, onOpenVolume }: Ga
             className={`${styles.card} ${vol.id === selectedVolumeId ? styles.selected : ''}`}
             onClick={() => onSelectVolume(vol.id)}
             onDoubleClick={() => handleOpenVolume(vol)}
+            {...previewAnchorProps}
+            onPointerEnter={(e) => {
+              setHoveredVolId(vol.id);
+              previewAnchorProps.onPointerEnter(e);
+            }}
             // 控件级行为（不经统一事件系统）：卡片是可聚焦按钮式控件（role="button"），
             // Enter 激活等同原生按钮的回车确认，属控件自身交互而非全局快捷键。
             onKeyDown={(e) => {
@@ -447,9 +423,10 @@ export function CoverGrid({ selectedVolumeId, onSelectVolume, onOpenVolume }: Ga
         );
       })}
 
-      {previewVolId !== null && previewMousePos && (
+      {previewVisible && previewVolId !== null && previewVolId === hoveredVolId && previewMousePos && (
         <CardPreview
           ref={popupRef}
+          panelProps={previewPanelProps}
           thumbnail={previewThumbnail ?? NO_THUMBNAIL}
           mousePos={previewMousePos}
           labels={previewLabels}

@@ -368,14 +368,10 @@ test.describe('Settings Persist Sanitize', () => {
     await page.goto('/');
     await page.waitForLoadState('networkidle');
 
-    await seedSettings(page, { 'gallery.hover_delay': '1000' });
-    await page.reload();
-    await page.waitForLoadState('networkidle');
-
     await page.locator('button[aria-label="设置"]').click();
-    await expect(page.getByLabel('悬停延迟（毫秒）')).toHaveValue('1000', { timeout: 3000 });
-    await expect(page.getByLabel('预览缩略图数')).toHaveValue('5');
+    await expect(page.getByLabel('预览缩略图数')).toHaveValue('5', { timeout: 3000 });
     await expect(page.getByLabel('导航浮窗侧边')).toHaveValue('left');
+    await expect(page.getByLabel('悬停延迟（毫秒）')).toHaveCount(0);
   });
 
   // 覆盖：sanitizeValues number 钳位 + 缺失字段补默认值
@@ -383,13 +379,13 @@ test.describe('Settings Persist Sanitize', () => {
     await page.goto('/');
     await page.waitForLoadState('networkidle');
 
-    await seedSettings(page, { 'gallery.hover_delay': '9999' });
+    await seedSettings(page, { 'gallery.hover_preview_count': '99' });
     await page.reload();
     await page.waitForLoadState('networkidle');
 
     await page.locator('button[aria-label="设置"]').click();
-    await expect(page.getByLabel('悬停延迟（毫秒）')).toHaveValue('5000', { timeout: 3000 });
-    await expect(page.getByLabel('预览缩略图数')).toHaveValue('5');
+    await expect(page.getByLabel('预览缩略图数')).toHaveValue('12', { timeout: 3000 });
+    await expect(page.getByLabel('导航浮窗侧边')).toHaveValue('left');
   });
 });
 

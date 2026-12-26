@@ -63,7 +63,7 @@
  * - 不持任务：附加效果的参数、在跑工作、进度与结果都归各图层服务，本组件只按事件发起同步
  */
 
-import { useEffect, useLayoutEffect, useCallback, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getVolume, useGallery, type GalleryVolume } from '@/components/Gallery/service';
@@ -89,6 +89,7 @@ import { LoadingIndicator } from '../LoadingIndicator/LoadingIndicator';
 import { AutoPlayPanel } from '@/components/AutoPlay/AutoPlayPanel';
 import { VolumeNavigator } from '@/components/VolumeNavigator/VolumeNavigator';
 import { onNativeEvent, emitNativeEvent } from '@/lib/native';
+import { useHoverVisibility } from '@/lib/hoverVisibility';
 import {
   provideReaderService,
   ReaderOperationError,
@@ -149,7 +150,12 @@ export function ReaderView() {
   const lastZoomModeDispatchedRef = useRef<ZoomMode>(useReader.getState().zoomMode);
 
   // 导航浮窗
-  const [navigatorVisible, setNavigatorVisible] = useState(false);
+  const {
+    visible: navigatorVisible,
+    show: showNavigator,
+    hide: hideNavigator,
+    panelProps: navigatorPanelProps,
+  } = useHoverVisibility({ openDelayMs: 0, closeDelayMs: 300 });
   const navigatorOpenRef = useRef(false);
   const navigatorSide = useReader((s) => s.navigatorSide);
   const navigatorTriggerMargin = useReader((s) => s.navigatorTriggerMargin);
@@ -244,13 +250,13 @@ export function ReaderView() {
       }
       if (shouldOpen) {
         navigatorOpenRef.current = true;
-        setNavigatorVisible(true);
+        showNavigator();
       }
     };
 
     window.addEventListener('mousemove', handler);
     return () => window.removeEventListener('mousemove', handler);
-  }, [navigatorSide, navigatorTriggerMargin]);
+  }, [navigatorSide, navigatorTriggerMargin, showNavigator]);
 
   // 离开阅读器：清空消息窗口与阅读器会话、复位图片工具栏的全局运行态（会话边界；切卷不清理）
   useEffect(() => {
@@ -802,24 +808,22 @@ export function ReaderView() {
         <VolumeNavigator
           volumeId={volumeId}
           side={navigatorSide}
+          panelProps={navigatorPanelProps}
           onClose={(explicitlyClosed) => {
             navigatorOpenRef.current = false;
             if (explicitlyClosed) navigatorExplicitlyClosedRef.current = true;
-            setNavigatorVisible(false);
+            hideNavigator();
           }}
           onNavigate={(targetId) => {
             // 有换屏操作在跑：本次确认（点击卡片与 Enter 共用本入口）不生效——不导航、不关浮窗、
             // 不写选中态，浮窗保持原状可再点。先判忙再动作，避免「已经导航、而路由触发的打开卷被
             // 丢弃」：那会让地址变化而画面停在旧卷
             if (runningOperationRef.current !== null) return;
-            navigatorOpenRef.current = false;
-            setNavigatorVisible(false);
+            // 确认后浮窗保持显示（关闭只来自 Esc 或指针离开）：切换后的新当前卷经 volumeId 变化
+            // 重新取数并定位选中项；确认当前卷无动作
             if (targetId !== volumeId) {
               useGallery.getState().selectVolume(targetId);
               navigate(`/read/${targetId}`);
-            } else {
-              // Enter 在当前卷：标记明确关闭，防止 mousemove 立即重新打开
-              navigatorExplicitlyClosedRef.current = true;
             }
           }}
         />

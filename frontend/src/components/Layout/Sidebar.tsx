@@ -7,7 +7,7 @@
  * 侧栏功能入口。
  *
  * 能力：
- * - 提供监控、扫描、缩略图、阅读进度、标签与设置入口
+ * - 提供监控、任务入口与浮窗、扫描、缩略图、阅读进度、标签与设置入口
  * - 提供完整扫描按钮与双图标扫描模式菜单
  *
  * 契约：
@@ -32,6 +32,8 @@ import {
   TagIcon,
   ThumbnailIcon,
 } from '@/components/icons';
+import { TaskViewer } from '@/components/TaskViewer/TaskViewer';
+import { useHoverVisibility } from '@/lib/hoverVisibility';
 import styles from './Sidebar.module.css';
 
 const SCAN_LONG_PRESS_MS = 600;
@@ -43,7 +45,12 @@ export function Sidebar() {
   const scanning = useLibraryStore((s) => s.scanning);
   const showToast = useToastStore((s) => s.showToast);
   const [generating, setGenerating] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const {
+    visible: menuOpen,
+    anchorProps: scanAnchorProps,
+    show: showScanMenu,
+    hide: closeScanMenu,
+  } = useHoverVisibility({ openDelayMs: 0, closeDelayMs: 0 });
   const scanControlRef = useRef<HTMLDivElement>(null);
   const scanLongPressTimerRef = useRef<number | null>(null);
   const scanPressPointerIdRef = useRef<number | null>(null);
@@ -65,11 +72,11 @@ export function Sidebar() {
 
     const handleOutsidePointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !scanControlRef.current?.contains(event.target)) {
-        setMenuOpen(false);
+        closeScanMenu();
       }
     };
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false);
+      if (event.key === 'Escape') closeScanMenu();
     };
 
     document.addEventListener('pointerdown', handleOutsidePointerDown);
@@ -78,7 +85,7 @@ export function Sidebar() {
       document.removeEventListener('pointerdown', handleOutsidePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [menuOpen]);
+  }, [menuOpen, closeScanMenu]);
 
   useEffect(() => {
     if (!menuOpen || !focusScanMenuItemRef.current) return;
@@ -98,7 +105,7 @@ export function Sidebar() {
 
   const runScan = (mode?: string) => {
     if (scanning) return;
-    setMenuOpen(false);
+    closeScanMenu();
     void triggerScan(mode);
   };
 
@@ -122,7 +129,7 @@ export function Sidebar() {
       return;
     }
     focusScanMenuItemRef.current = focusFirstItem;
-    setMenuOpen(true);
+    showScanMenu();
   };
 
   const handleScanPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -134,7 +141,7 @@ export function Sidebar() {
     scanLongPressTimerRef.current = window.setTimeout(() => {
       scanLongPressTimerRef.current = null;
       scanLongPressedRef.current = true;
-      setMenuOpen(true);
+      showScanMenu();
     }, SCAN_LONG_PRESS_MS);
   };
 
@@ -177,22 +184,10 @@ export function Sidebar() {
     openScanMenu(true);
   };
 
-  const handleControlPointerEnter = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.pointerType === 'mouse') setMenuOpen(true);
-  };
-
-  const handleControlPointerLeave = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.pointerType === 'mouse') {
-      clearScanLongPress();
-      scanLongPressedRef.current = false;
-      setMenuOpen(false);
-    }
-  };
-
   const handleControlBlur = (event: React.FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget;
     if (!(nextTarget instanceof Node) || !event.currentTarget.contains(nextTarget)) {
-      setMenuOpen(false);
+      closeScanMenu();
     }
   };
 
@@ -232,11 +227,16 @@ export function Sidebar() {
       >
         <MonitorIcon />
       </button>
+      <TaskViewer buttonClassName={styles.button ?? ''} />
       <div
         ref={scanControlRef}
         className={styles.scanControl}
-        onPointerEnter={handleControlPointerEnter}
-        onPointerLeave={handleControlPointerLeave}
+        {...scanAnchorProps}
+        onPointerLeave={(event) => {
+          scanAnchorProps.onPointerLeave(event);
+          clearScanLongPress();
+          scanLongPressedRef.current = false;
+        }}
         onPointerUp={handleControlPointerUp}
         onPointerCancel={handleControlPointerCancel}
         onBlur={handleControlBlur}

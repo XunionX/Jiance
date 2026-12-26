@@ -12,6 +12,7 @@
  * - 读取阈值取设置下限 1 MiB：大卷以高熵 PNG 撑过阈值，小卷低于阈值
  * - 缓存目录位于库根之外，由用例自建自删；设置改动在 finally 恢复
  * - 解压任务经 /api/tasks/query 按 volume_id 标签取用，不依赖任务列表位置
+ * - 解压成功完成的任务进度为 1（progress === 1），失败任务保持已上报进度 0
  * - 前端重试：单页经 SmartImage 的 202 轮询重取、行填充经 RowFillMode 的 202 重试
  * - 前置：共享组根由 `ensureSharedRoots` 自愈注册；本文件全部卷为私有根自造并在用例内清理
  */
@@ -353,6 +354,7 @@ test.describe('缓存读取决策', () => {
 
       const finalTask = await waitTask(request, first.taskId!);
       expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
       expect(finalTask.failure_reason, '成功任务无失败原因').toBeNull();
 
       // 正式目录与账目就绪（设置值经后端 canonicalize 后落账目）
@@ -418,7 +420,9 @@ test.describe('缓存读取决策', () => {
       expect(taskIds.size, '并发请求应复用同一任务').toBe(1);
       expect((await volumeTasks(request, vol.id)).length, '同卷只应有一个解压任务').toBe(1);
 
-      expect((await waitTask(request, [...taskIds][0]!)).status).toBe('succeeded');
+      const finalTask = await waitTask(request, [...taskIds][0]!);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
     } finally {
       await restoreSettings(request, original, ['compression_cache.cache_dir', 'compression_cache.threshold']);
       await cleanupPrivateRoot(request, priv);
@@ -453,7 +457,9 @@ test.describe('缓存读取决策', () => {
 
       const first = await readPage(request, vol.id, 0);
       expect(first.status).toBe(202);
-      expect((await waitTask(request, first.taskId!)).status).toBe('succeeded');
+      const finalTask = await waitTask(request, first.taskId!);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
       expect(existsSync(join(cacheDir, String(vol.id), 'sub')), '缓存目录应保留子目录结构').toBe(true);
 
       for (let page = 0; page < 3; page++) {
@@ -502,7 +508,9 @@ test.describe('批量取页重试', () => {
       expect(tasks.map((t) => t.task_id)).toEqual([firstBody.task_id]);
       expect(tasks[0]!.task_type).toBe('decompression');
       expect(tasks[0]!.tags).toEqual({ volume_id: String(vol.id) });
-      expect((await waitTask(request, firstBody.task_id!)).status).toBe('succeeded');
+      const finalTask = await waitTask(request, firstBody.task_id!);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
 
       const retry = await request.post(batchUrl, { data: range });
       expect(retry.status(), '任务成功后重试应 200').toBe(200);
@@ -557,6 +565,7 @@ test.describe('解压任务失败', () => {
       expect(first.status).toBe(202);
       const finalTask = await waitTask(request, first.taskId!);
       expect(finalTask.status).toBe('failed');
+      expect(finalTask.progress, '失败任务保持已上报进度 0').toBe(0);
       expect(typeof finalTask.failure_reason, '失败任务 failure_reason 应为字符串').toBe('string');
       expect(finalTask.failure_reason!.length).toBeGreaterThan(0);
       expect(finalTask).not.toHaveProperty('error');
@@ -600,7 +609,9 @@ test.describe('缓存失效清理', () => {
 
       const first = await readPage(request, vol.id, 0);
       expect(first.status).toBe(202);
-      expect((await waitTask(request, first.taskId!)).status).toBe('succeeded');
+      const finalTask = await waitTask(request, first.taskId!);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
       const volumeDir = join(cacheDir, String(vol.id));
       await waitUntil('内容变化前账目就绪', () => (cacheRows(vol.id)?.length ?? 0) > 0);
       const beforeRows = cacheRows(vol.id);
@@ -649,7 +660,9 @@ test.describe('缓存失效清理', () => {
 
       const first = await readPage(request, vol.id, 0);
       expect(first.status).toBe(202);
-      expect((await waitTask(request, first.taskId!)).status).toBe('succeeded');
+      const finalTask = await waitTask(request, first.taskId!);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
       const volumeDir = join(cacheDir, String(vol.id));
       await waitUntil('删卷前账目就绪', () => (cacheRows(vol.id)?.length ?? 0) > 0);
       const beforeRows = cacheRows(vol.id);
@@ -704,6 +717,12 @@ test.describe('前端读取重试', () => {
       await expect(ready.first(), '等待解压任务后图片应就绪').toBeVisible({ timeout: 15_000 });
       const img = ready.first().locator('img').first();
       expect(await waitImageLoaded(img), '图片应实际加载成功').toBe(true);
+
+      const tasks = await volumeTasks(request, vol.id);
+      expect(tasks.length, '大卷应只创建一个解压任务').toBe(1);
+      const finalTask = await waitTask(request, tasks[0]!.task_id);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
     } finally {
       await restoreSettings(request, original, ['compression_cache.cache_dir', 'compression_cache.threshold']);
       await cleanupPrivateRoot(request, priv);
@@ -748,6 +767,12 @@ test.describe('前端读取重试', () => {
       await expect(rows.first(), '等待解压任务后应渲染行').toBeVisible({ timeout: 15_000 });
       const pageImg = rows.first().locator('[data-testid="row-fill-page"] img').first();
       expect(await waitImageLoaded(pageImg), '行内图片应实际加载成功').toBe(true);
+
+      const tasks = await volumeTasks(request, vol.id);
+      expect(tasks.length, '大卷应只创建一个解压任务').toBe(1);
+      const finalTask = await waitTask(request, tasks[0]!.task_id);
+      expect(finalTask.status).toBe('succeeded');
+      expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
     } finally {
       await restoreSettings(request, original, ['compression_cache.cache_dir', 'compression_cache.threshold']);
       await cleanupPrivateRoot(request, priv);

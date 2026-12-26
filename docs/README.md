@@ -40,7 +40,7 @@
 | [标签.md](标签.md) | `e2e/tests/labels.spec.ts` |
 | [标签实现.md](标签实现.md) | `e2e/tests/labels.spec.ts` |
 | [卷管理.md](卷管理.md) | `e2e/tests/scan.spec.ts`、`e2e/tests/volumes.spec.ts` |
-| [任务系统.md](任务系统.md) | `e2e/tests/tasks.spec.ts` |
+| [任务系统.md](任务系统.md) | `e2e/tests/tasks.spec.ts`、`e2e/tests/task-viewer.spec.ts` |
 | [数据库管理.md](数据库管理.md) | 无对应用例（数据库基础设施，由各功能用例间接覆盖） |
 | [数据摆放原则.md](数据摆放原则.md) | 无对应用例（数据布局设计，由卷 / 扫描用例间接覆盖） |
 | [桌面特殊功能.md](桌面特殊功能.md) | 无对应用例（桌面壳专属，容器化 e2e 不覆盖） |

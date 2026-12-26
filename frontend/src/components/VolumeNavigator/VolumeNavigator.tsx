@@ -12,6 +12,7 @@ import { useState, useCallback, useRef, useEffect, useLayoutEffect } from 'react
 import { api, TRANSPARENT_IMG } from '@/api/client';
 import { getNeighbors } from '@/components/Gallery/service';
 import { CONTEXT_VOLUME_NAVIGATOR, onNativeEvent, pushContext } from '@/lib/native';
+import type { HoverVisibilityResult } from '@/lib/hoverVisibility';
 import styles from './VolumeNavigator.module.css';
 import type { VolumeInfo } from '@/api/types';
 import type { NavigatorSide } from '@/stores/frontendSettings';
@@ -22,18 +23,19 @@ interface VolumeNavigatorProps {
   volumeId: number;
   /** 浮窗出现的侧边 */
   side: NavigatorSide;
+  /** 挂到浮窗根节点的面板指针事件（显隐由调用方的悬停显隐控制） */
+  panelProps: HoverVisibilityResult['panelProps'];
   /** 关闭回调；explicitlyClosed=true 表示显式关闭（如 Esc），避免鼠标边缘立即重新打开 */
   onClose: (explicitlyClosed?: boolean) => void;
   /** 导航回调；targetId 为要跳转的卷 ID */
   onNavigate: (targetId: number) => void;
 }
 
-// 浮窗行为常量：每次预加载条数、卡片尺寸/间距（用于计算容量 capacity）、鼠标离开自动关闭延迟。
+// 浮窗行为常量：每次预加载条数、卡片尺寸/间距（用于计算容量 capacity）。
 const NAVIGATOR_PAGE_SIZE = 15;
 const CARD_W = 120;
 const CARD_H = 160;
 const CARD_GAP = 8;
-const CLOSE_DELAY_MS = 300;
 
 /**
  * 滑窗切片算法：以选中项 selectedIdx 为中心取 cap 个槽位，
@@ -57,7 +59,7 @@ function computeSlots(
   return slots;
 }
 
-export function VolumeNavigator({ volumeId, side, onClose, onNavigate }: VolumeNavigatorProps) {
+export function VolumeNavigator({ volumeId, side, panelProps, onClose, onNavigate }: VolumeNavigatorProps) {
     const [cachedItems, setCachedItems] = useState<VolumeInfo[]>([]);
     const [selectedIdx, setSelectedIdx] = useState(-1);
     const [hasPrev, setHasPrev] = useState(false);
@@ -65,7 +67,6 @@ export function VolumeNavigator({ volumeId, side, onClose, onNavigate }: VolumeN
     const [loading, setLoading] = useState(true);
     const [capacity, setCapacity] = useState(0);
     const containerRef = useRef<HTMLDivElement>(null);
-    const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const mountedRef = useRef(true);
     const loadingMoreRef = useRef(false);
 
@@ -95,7 +96,6 @@ export function VolumeNavigator({ volumeId, side, onClose, onNavigate }: VolumeN
 
     useEffect(() => {
       return () => {
-        if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
         if (tipTimerRef.current) clearTimeout(tipTimerRef.current);
       };
     }, []);
@@ -277,21 +277,6 @@ export function VolumeNavigator({ volumeId, side, onClose, onNavigate }: VolumeN
       return off;
     }, [onClose]);
 
-    // 鼠标事件
-    const handleMouseLeave = useCallback(() => {
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = setTimeout(() => {
-        onClose();
-      }, CLOSE_DELAY_MS);
-    }, [onClose]);
-
-    const handleMouseEnter = useCallback(() => {
-      if (closeTimerRef.current) {
-        clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-    }, []);
-
     const slots = computeSlots(cachedItems, selectedIdx, capacity);
 
     return (
@@ -299,8 +284,7 @@ export function VolumeNavigator({ volumeId, side, onClose, onNavigate }: VolumeN
         ref={containerRef}
         className={`${styles.navigator} ${styles[side] || ''}`}
         data-testid="volume-navigator"
-        onMouseLeave={handleMouseLeave}
-        onMouseEnter={handleMouseEnter}
+        {...panelProps}
       >
         {loading ? (
           <div className={styles.loading}>加载中...</div>

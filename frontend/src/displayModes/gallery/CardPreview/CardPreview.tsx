@@ -19,6 +19,11 @@ interface CardPreviewProps {
   failed: boolean;
   previewCount: number;
   onLabelClick: (labelId: number) => void;
+  /** 根节点的面板指针事件（显隐由调用方的悬停显隐控制） */
+  panelProps?: {
+    onPointerEnter: (e: React.PointerEvent) => void;
+    onPointerLeave: (e: React.PointerEvent) => void;
+  };
 }
 
 const THUMB_W = 160;
@@ -66,6 +71,7 @@ export const CardPreview = forwardRef<HTMLDivElement, CardPreviewProps>(function
   failed,
   previewCount,
   onLabelClick,
+  panelProps,
 }: CardPreviewProps, ref) {
   const actualCount = Math.min(previewCount, pageCount);
   const contentW = actualCount * THUMB_W + (actualCount - 1) * GAP;
@@ -83,6 +89,7 @@ export const CardPreview = forwardRef<HTMLDivElement, CardPreviewProps>(function
       data-testid="card-preview"
       className={styles.popup}
       style={{ left: pos.left, top: pos.top }}
+      {...panelProps}
     >
       <div className={styles.thumbnails}>
         {thumbs.map(i => (

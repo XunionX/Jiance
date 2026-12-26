@@ -30,6 +30,7 @@ import { useVolumeKindsStore } from './stores/volumeKinds';
 import { useScanModesStore } from './stores/scanModes';
 import { useUIStore } from './stores/ui';
 import { STORAGE_KEYS } from './constants';
+import { HoverPanelProvider } from '@/lib/hoverVisibility';
 import styles from './App.module.css';
 // 应用装配：登记各显示模式的实现声明（引入即完成注册）
 import '@/displayModes/reader';
@@ -78,76 +79,78 @@ function AppShell() {
   }, [fetchRoots, loadLabelTypes, loadVolumeKinds, loadScanModes]);
 
   return (
-    <div className={styles.app}>
-      <MonitorBar />
-      <Toast />
-      <ScanOverlay />
-      <Sidebar />
-      <main className={styles.main}>
-        <Routes>
-          <Route path="/" element={<GalleryHost />} />
-          <Route path="/read/:volumeId" element={<ReaderView />} />
-          <Route path="/read/:volumeId/:page" element={<ReaderView />} />
-        </Routes>
-      </main>
+    <HoverPanelProvider>
+      <div className={styles.app}>
+        <MonitorBar />
+        <Toast />
+        <ScanOverlay />
+        <Sidebar />
+        <main className={styles.main}>
+          <Routes>
+            <Route path="/" element={<GalleryHost />} />
+            <Route path="/read/:volumeId" element={<ReaderView />} />
+            <Route path="/read/:volumeId/:page" element={<ReaderView />} />
+          </Routes>
+        </main>
 
-      <Overlay
-        open={overlay === 'settings'}
-        onClose={closeOverlay}
-        title="设置"
-        footer={
-          <button
-            className={styles.saveBtn}
-            onClick={() => settingsRef.current?.save()}
-          >
-            保存
-          </button>
-        }
-      >
-        <SettingsPage ref={settingsRef} />
-      </Overlay>
-      <Overlay open={overlay === 'progress'} onClose={closeOverlay} title="阅读进度">
-        <ProgressPage />
-      </Overlay>
-      <Overlay open={overlay === 'resetData'} onClose={closeOverlay} title="重置数据">
-        <ResetData />
-      </Overlay>
-      <Overlay
-        open={overlay === 'labelPicker'}
-        onClose={closeOverlay}
-        title="选择标签"
-        footer={
-          <button
-            className={styles.saveBtn}
-            onClick={async () => {
-              await labelPickerRef.current?.save();
-              closeOverlay();
+        <Overlay
+          open={overlay === 'settings'}
+          onClose={closeOverlay}
+          title="设置"
+          footer={
+            <button
+              className={styles.saveBtn}
+              onClick={() => settingsRef.current?.save()}
+            >
+              保存
+            </button>
+          }
+        >
+          <SettingsPage ref={settingsRef} />
+        </Overlay>
+        <Overlay open={overlay === 'progress'} onClose={closeOverlay} title="阅读进度">
+          <ProgressPage />
+        </Overlay>
+        <Overlay open={overlay === 'resetData'} onClose={closeOverlay} title="重置数据">
+          <ResetData />
+        </Overlay>
+        <Overlay
+          open={overlay === 'labelPicker'}
+          onClose={closeOverlay}
+          title="选择标签"
+          footer={
+            <button
+              className={styles.saveBtn}
+              onClick={async () => {
+                await labelPickerRef.current?.save();
+                closeOverlay();
+              }}
+            >
+              保存
+            </button>
+          }
+        >
+          <LabelPicker ref={labelPickerRef} />
+        </Overlay>
+        <Overlay open={overlay === 'labelManager'} onClose={closeOverlay} title="标签管理">
+          <LabelManager />
+        </Overlay>
+        <Overlay open={overlay === 'failedVolumes'} onClose={closeOverlay} title="失败卷">
+          <FailedVolumes />
+        </Overlay>
+        <Overlay open={overlay === 'help'} onClose={closeOverlay} title="快捷键帮助" wide>
+          <KeyboardHelp />
+        </Overlay>
+
+        {showOnboarding && (
+          <OnboardingTour
+            onClose={() => {
+              localStorage.setItem(STORAGE_KEYS.onboarded, '1');
+              setShowOnboarding(false);
             }}
-          >
-            保存
-          </button>
-        }
-      >
-        <LabelPicker ref={labelPickerRef} />
-      </Overlay>
-      <Overlay open={overlay === 'labelManager'} onClose={closeOverlay} title="标签管理">
-        <LabelManager />
-      </Overlay>
-      <Overlay open={overlay === 'failedVolumes'} onClose={closeOverlay} title="失败卷">
-        <FailedVolumes />
-      </Overlay>
-      <Overlay open={overlay === 'help'} onClose={closeOverlay} title="快捷键帮助" wide>
-        <KeyboardHelp />
-      </Overlay>
-
-      {showOnboarding && (
-        <OnboardingTour
-          onClose={() => {
-            localStorage.setItem(STORAGE_KEYS.onboarded, '1');
-            setShowOnboarding(false);
-          }}
-        />
-      )}
-    </div>
+          />
+        )}
+      </div>
+    </HoverPanelProvider>
   );
 }

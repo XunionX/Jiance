@@ -17,8 +17,9 @@
  *
  * 契约：
  * - 全部函数为纯字节构造，不触碰文件系统；落盘与 mtime 固定由调用方负责
- * - GIF LZW 编码精确对齐后端 image crate 所用解码器（weezl）的宽度增长时序（LSB-first），
- *   WebP 位流按 libwebp 解码器读取顺序排列——字节级行为不得改变
+ * - GIF LZW 编码精确对齐后端 image crate 所用解码器（weezl）的宽度增长时序（LSB-first）；
+ *   WebP 位流按 VP8L 规范（LSB-first）构造，各 Huffman 简单树的符号落在对应字母表范围内
+ *   ——字节级行为不得改变
  * - `gifLzwSubBlock` 仅适用于小图（子块 length 字段仅 1 字节）；大图用
  *   `gifLzwSubBlockMulti`（数据按 ≤255 字节切分）
  */
@@ -191,7 +192,13 @@ export function buildGif(frames: number[][], width = 2, height = 2, delayCs = 10
   return Buffer.concat(parts);
 }
 
-/** VP8L 无损位流（1x1 像素，5 棵双符号树 {0,255}，位序按 libwebp 解码器实现） */
+/**
+ * VP8L 无损位流（1x1 像素，LSB-first）。
+ *
+ * 前 4 棵双符号简单树取 {0, 255}（green / red / blue / alpha 字母表均含 255），
+ * 距离树取 {0, 1}——距离字母表只有 40 个符号，越界符号会被严格解码器判为位流损坏；
+ * 1×1 图像无回溯引用，像素数据不读取距离树。
+ */
 export function vp8lFrame1x1(px: [number, number, number, number]): Buffer {
   const [r, g, b, a] = px;
   const redD = (r - g) & 0xff;
@@ -211,7 +218,7 @@ export function vp8lFrame1x1(px: [number, number, number, number]): Buffer {
   for (let i = 0; i < 5; i++) {
     bits.push(1, 1, 1); // simple code, num_symbols=2, is_first_8bits=1
     pushBits(0, 8); // sym0 = 0
-    pushBits(255, 8); // sym1 = 255
+    pushBits(i === 4 ? 1 : 255, 8); // sym1：距离树取字母表内 1，其余取 255
   }
   // 图像数据：green / red' / blue' / alpha 各 1 bit（0=符号0，1=符号255）
   const toBit = (v: number) => (v === 0 ? 0 : 1);
