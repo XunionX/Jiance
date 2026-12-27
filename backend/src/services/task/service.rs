@@ -5,11 +5,12 @@
 //!
 //! 能力：
 //! - 创建任务并保存执行闭包产生的 future
-//! - 按任务标识安排执行与立即停止，由执行闭包自行更新进度
+//! - 按任务标识安排执行与立即停止，由执行闭包经任务句柄自行更新进度
+//! - 失败收敛时保存错误信息；重试无效属性由执行闭包经任务句柄设置，停止与 panic 为否
 //! - 查询、列出任务只读视图
 //! - 异步等待已启动任务结束并返回最终视图
 //!
-//! 契约：服务列表持有任务记录；启停准入与状态迁移由本服务维护，执行 future 由记录保存，执行真正开始时进入 Running；TaskView 是唯一实时只读视图，底层 Task 不对外暴露；行为定义见 docs/任务系统.md。
+//! 契约：服务列表持有任务记录；启停准入与状态迁移由本服务经任务句柄维护，执行 future 由记录保存，执行真正开始时进入 Running；TaskView 是唯一实时只读视图，底层 Task 不对外暴露；行为定义见 docs/任务系统.md。
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,14 +24,14 @@ use tokio::sync::watch;
 
 use crate::error::AppError;
 use crate::models::task::{
-    CreateTaskRequest, SharedTask, StopSignal, Task, TaskError, TaskErrorInfo, TaskListQuery, TaskStatus, TaskView,
+    CreateTaskRequest, StopSignal, Task, TaskError, TaskErrorInfo, TaskHandle, TaskListQuery, TaskStatus, TaskView,
 };
 
 type TaskExecution = BoxFuture<'static, Result<(), TaskErrorInfo>>;
 
-/// 服务为单条任务保存的共享状态引用、执行 future、结束通知发送端与停止信号。
+/// 服务为单条任务保存的任务句柄、执行 future、结束通知发送端与停止信号。
 pub(super) struct TaskEntry {
-    task: SharedTask,
+    task: TaskHandle,
     execution: Option<TaskExecution>,
     watch_sender: watch::Sender<TaskView>,
     signal: StopSignal,
@@ -64,10 +65,10 @@ impl TaskService {
         }
     }
 
-    /// 创建处于 Created 状态的任务，返回共享同一任务状态的只读视图；把共享任务引用与停止信号交给执行闭包并保存 future，本调用不启动任务。
+    /// 创建处于 Created 状态的任务，返回共享同一任务状态的只读视图；把任务句柄与停止信号交给执行闭包并保存 future，本调用不启动任务。
     pub(crate) fn create_task<F, Fut>(&self, request: CreateTaskRequest, execute: F) -> Result<TaskView, TaskError>
     where
-        F: FnOnce(SharedTask, StopSignal) -> Fut + Send + 'static,
+        F: FnOnce(TaskHandle, StopSignal) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), TaskErrorInfo>> + Send + 'static,
     {
         if request.task_type.is_empty() {
@@ -79,20 +80,21 @@ impl TaskService {
             .display_name
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| request.task_type.clone());
-        let task = Arc::new(Mutex::new(Task {
+        let task = TaskHandle::new(Task {
             task_id: task_id.clone(),
             task_type: request.task_type,
             display_name,
             status: TaskStatus::Created,
             progress: 0.0,
             error: None,
+            retry_ineffective: false,
             tags: request.tags,
             details: request.details,
-        }));
+        });
         let signal = StopSignal::new();
-        let execution: TaskExecution = Box::pin(execute(Arc::clone(&task), signal.clone()));
-        let view = TaskView::new(Arc::clone(&task));
-        let (watch_sender, _) = watch::channel(TaskView::new(Arc::clone(&task)));
+        let execution: TaskExecution = Box::pin(execute(task.clone(), signal.clone()));
+        let view = TaskView::new(task.clone());
+        let (watch_sender, _) = watch::channel(TaskView::new(task.clone()));
         let entry = TaskEntry {
             task,
             execution: Some(execution),
@@ -118,8 +120,7 @@ impl TaskService {
         let mut tasks = self.tasks.lock().map_err(|_| TaskError::InvalidExecutionState(task_id.to_owned()))?;
         let entry = tasks.get_mut(task_id).ok_or_else(|| TaskError::TaskNotFound(task_id.to_owned()))?;
         let execution = {
-            let task = entry.task.lock().map_err(|_| TaskError::InvalidExecutionState(task_id.to_owned()))?;
-            match task.status {
+            match entry.task.with_task(|task| task.status) {
                 TaskStatus::Succeeded | TaskStatus::Failed => {
                     return Err(TaskError::TaskAlreadyTerminated(task_id.to_owned()));
                 }
@@ -153,14 +154,12 @@ impl TaskService {
         let waits_for_execution = {
             let mut tasks = self.tasks.lock().map_err(|_| TaskError::InvalidExecutionState(task_id.to_owned()))?;
             let entry = tasks.get_mut(task_id).ok_or_else(|| TaskError::TaskNotFound(task_id.to_owned()))?;
-            let mut task = entry.task.lock().map_err(|_| TaskError::InvalidExecutionState(task_id.to_owned()))?;
-            match task.status {
+            match entry.task.with_task(|task| task.status) {
                 TaskStatus::Succeeded | TaskStatus::Failed => {
                     return Err(TaskError::TaskAlreadyTerminated(task_id.to_owned()));
                 }
                 TaskStatus::Created | TaskStatus::Pending => {
-                    task.status = TaskStatus::Failed;
-                    task.error = Some(TaskErrorInfo::stopped());
+                    entry.task.stop_unstarted();
                     entry.execution.take();
                     false
                 }
@@ -186,22 +185,25 @@ impl TaskService {
         }
         let tasks = self.tasks.lock().map_err(|_| TaskError::InvalidExecutionState(task_id.to_owned()))?;
         let entry = tasks.get(task_id).ok_or_else(|| TaskError::TaskNotFound(task_id.to_owned()))?;
-        Ok(TaskView::new(Arc::clone(&entry.task)))
+        Ok(TaskView::new(entry.task.clone()))
     }
 
-    /// 按类型、状态与标签筛选任务，返回按任务标识升序排列的实时只读视图。
+    /// 按类型、状态、标签与重试无效属性筛选任务，返回按任务标识升序排列的实时只读视图。
     ///
-    /// 未设置的类型、空状态列表或空标签不限制筛选；非空标签要求任务标签包含其中全部键值对；无匹配时返回空数组。
+    /// 未设置的类型、空状态列表、空标签或未设置的重试无效属性不限制筛选；非空标签要求任务标签包含其中全部键值对；设置重试无效属性时按任务属性精确匹配；无匹配时返回空数组。
     pub fn list_tasks(&self, query: &TaskListQuery) -> Vec<TaskView> {
         let tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
         let mut views = Vec::with_capacity(tasks.len());
         for entry in tasks.values() {
-            let task = entry.task.lock().unwrap_or_else(|error| error.into_inner());
-            let matches_type = query.task_type.as_deref().is_none_or(|task_type| task.task_type.as_str() == task_type);
-            let matches_status = query.statuses.is_empty() || query.statuses.contains(&task.status);
-            let matches_tags = query.tags.is_empty() || query.tags.iter().all(|(key, value)| task.tags.get(key) == Some(value));
-            if matches_type && matches_status && matches_tags {
-                views.push(TaskView::new(Arc::clone(&entry.task)));
+            let matched = entry.task.with_task(|task| {
+                let matches_type = query.task_type.as_deref().is_none_or(|task_type| task.task_type.as_str() == task_type);
+                let matches_status = query.statuses.is_empty() || query.statuses.contains(&task.status);
+                let matches_tags = query.tags.is_empty() || query.tags.iter().all(|(key, value)| task.tags.get(key) == Some(value));
+                let matches_retry_ineffective = query.retry_ineffective.is_none_or(|want| task.retry_ineffective == want);
+                matches_type && matches_status && matches_tags && matches_retry_ineffective
+            });
+            if matched {
+                views.push(TaskView::new(entry.task.clone()));
             }
         }
         views.sort_by_key(|view| view.task_id());
@@ -235,20 +237,18 @@ impl TaskService {
 
     /// 执行 future 并收敛最终结果。
     ///
-    /// 进入 future 前将非终止任务置为 Running 并把进度归零；执行结束后按执行结果收敛：
-    /// 成功即 Succeeded，失败即 Failed 并保存错误。已终止任务不执行且不发送结束通知。
+    /// 进入 future 前经任务句柄将 `Created` / `Pending` 任务置为 Running 并把进度归零；执行结束后
+    /// 经任务句柄按执行结果收敛：成功即 Succeeded 并清空错误，失败即 Failed 并保存错误
+    /// （不写重试无效属性，该属性由执行闭包经任务句柄设置）。已终止任务不执行且不发送结束通知。
     async fn run_task(&self, task_id: String, execution: TaskExecution) {
         {
             let tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
             let Some(entry) = tasks.get(&task_id) else {
                 return;
             };
-            let mut task = entry.task.lock().unwrap_or_else(|error| error.into_inner());
-            if matches!(task.status, TaskStatus::Succeeded | TaskStatus::Failed) {
+            if !entry.task.begin_running() {
                 return;
             }
-            task.status = TaskStatus::Running;
-            task.progress = 0.0;
         }
 
         let result = match AssertUnwindSafe(execution).catch_unwind().await {
@@ -263,22 +263,8 @@ impl TaskService {
         let Some(entry) = tasks.get_mut(&task_id) else {
             return;
         };
-        {
-            let mut task = entry.task.lock().unwrap_or_else(|error| error.into_inner());
-            if task.status == TaskStatus::Running {
-                match result {
-                    Ok(()) => {
-                        task.status = TaskStatus::Succeeded;
-                        task.error = None;
-                    }
-                    Err(error) => {
-                        task.status = TaskStatus::Failed;
-                        task.error = Some(error);
-                    }
-                }
-            }
-        }
-        let view = TaskView::new(Arc::clone(&entry.task));
+        entry.task.finish(result);
+        let view = TaskView::new(entry.task.clone());
         let _ = entry.watch_sender.send_replace(view);
     }
 }
@@ -305,7 +291,9 @@ mod tests {
 
     use crate::models::task::{TaskError, TaskErrorKind, TaskView};
 
-    use super::{CreateTaskRequest, TaskErrorInfo, TaskExecution, TaskListQuery, TaskService, TaskStatus};
+    use super::{
+        CreateTaskRequest, TaskErrorInfo, TaskExecution, TaskListQuery, TaskService, TaskStatus,
+    };
 
     const TASK_TYPE: &str = "memory-task";
 
@@ -318,22 +306,23 @@ mod tests {
         }
     }
 
-    /// 列表查询：只设任务类型，状态与标签不限制。
+    /// 列表查询：只设任务类型，状态、标签与重试无效属性不限制。
     fn type_query(task_type: Option<&str>) -> TaskListQuery {
         TaskListQuery {
             task_type: task_type.map(str::to_owned),
             statuses: Vec::new(),
             tags: HashMap::new(),
+            retry_ineffective: None,
         }
     }
 
-    /// 断言视图处于停止后的失败状态：failed、错误类型 stopped、内容「任务已停止」、重试无效标注为否。
+    /// 断言视图处于停止后的失败状态：failed、错误类型 stopped、内容「任务已停止」、重试无效属性为否。
     fn assert_stopped(view: &TaskView) {
         assert_eq!(view.status(), TaskStatus::Failed);
         let error = view.error().expect("停止的任务应有错误信息");
         assert_eq!(error.kind, TaskErrorKind::Stopped);
         assert_eq!(error.message, "任务已停止");
-        assert!(!error.retry_ineffective);
+        assert!(!view.retry_ineffective());
     }
 
     fn take_execution(service: &TaskService, task_id: &str) -> TaskExecution {
@@ -484,12 +473,12 @@ mod tests {
             let (continue_tx, continue_rx) = oneshot::channel();
             let (finish_tx, finish_rx) = oneshot::channel();
             let task = service
-                .create_task(create_request(TASK_TYPE), move |shared, _| {
+                .create_task(create_request(TASK_TYPE), move |task, _| {
                     Box::pin(async move {
-                        shared.lock().unwrap().report_progress(0.4);
+                        task.report_progress(0.4);
                         progress_tx.send(0.4).unwrap();
                         continue_rx.await.unwrap();
-                        shared.lock().unwrap().report_progress(0.8);
+                        task.report_progress(0.8);
                         progress_tx.send(0.8).unwrap();
                         finish_rx.await.unwrap();
                         Ok(())
@@ -641,16 +630,17 @@ mod tests {
             let view = service.get_task(&task_id).unwrap();
             assert_eq!(view.status(), TaskStatus::Succeeded);
             assert_eq!(view.error(), None);
+            assert!(!view.retry_ineffective());
         }
 
         #[tokio::test]
         async fn converges_failure_and_preserves_reason() {
             let service = TaskService::new();
-            let failure = TaskErrorInfo::new(TaskErrorKind::FileRead, "执行闭包返回失败");
+            let error = TaskErrorInfo::new(TaskErrorKind::FileRead, "执行闭包返回失败");
             let task = service
                 .create_task(create_request(TASK_TYPE), {
-                    let failure = failure.clone();
-                    move |_, _| Box::pin(async move { Err(failure) })
+                    let error = error.clone();
+                    move |_, _| Box::pin(async move { Err(error) })
                 })
                 .unwrap();
             let task_id = task.task_id();
@@ -660,18 +650,19 @@ mod tests {
 
             let view = service.get_task(&task_id).unwrap();
             assert_eq!(view.status(), TaskStatus::Failed);
-            assert_eq!(view.error(), Some(failure));
+            assert_eq!(view.error(), Some(error));
+            assert!(!view.retry_ineffective());
         }
 
         #[tokio::test]
         async fn converges_failure_and_preserves_retry_ineffective_flag() {
             let service = TaskService::new();
-            let mut failure = TaskErrorInfo::internal("确定性失败");
-            failure.retry_ineffective = true;
             let task = service
-                .create_task(create_request(TASK_TYPE), {
-                    let failure = failure.clone();
-                    move |_, _| Box::pin(async move { Err(failure) })
+                .create_task(create_request(TASK_TYPE), |task, _| {
+                    Box::pin(async move {
+                        task.report_retry_ineffective();
+                        Err(TaskErrorInfo::internal("确定性失败"))
+                    })
                 })
                 .unwrap();
             let task_id = task.task_id();
@@ -684,7 +675,7 @@ mod tests {
             let error = view.error().expect("失败任务应有错误信息");
             assert_eq!(error.kind, TaskErrorKind::Internal);
             assert_eq!(error.message, "确定性失败");
-            assert!(error.retry_ineffective);
+            assert!(view.retry_ineffective());
         }
 
         #[tokio::test]
@@ -701,6 +692,7 @@ mod tests {
             let error = view.error().expect("panic 后应有错误信息");
             assert_eq!(error.kind, TaskErrorKind::Internal);
             assert_eq!(error.message, "任务执行异常终止");
+            assert!(!view.retry_ineffective());
         }
     }
 
@@ -775,6 +767,7 @@ mod tests {
                 task_type: None,
                 statuses: vec![TaskStatus::Succeeded, TaskStatus::Failed],
                 tags: HashMap::new(),
+                retry_ineffective: None,
             };
 
             let tasks = service.list_tasks(&query);
@@ -794,10 +787,85 @@ mod tests {
                 task_type: None,
                 statuses: vec![TaskStatus::Running],
                 tags: HashMap::new(),
+                retry_ineffective: None,
             });
 
             assert!(unknown_type.is_empty());
             assert!(unmatched_status.is_empty());
+        }
+
+        /// 创建并执行一个失败任务，返回最终视图；`retry_ineffective` 为真时闭包在失败前经任务句柄置位。
+        async fn failed_task(service: &TaskService, request: CreateTaskRequest, retry_ineffective: bool) -> TaskView {
+            let task = service
+                .create_task(request, move |task, _| {
+                    Box::pin(async move {
+                        if retry_ineffective {
+                            task.report_retry_ineffective();
+                        }
+                        Err(TaskErrorInfo::internal("失败"))
+                    })
+                })
+                .unwrap();
+            let task_id = task.task_id();
+            let execution = take_execution(service, &task_id);
+            service.clone().run_task(task_id.clone(), execution).await;
+            service.get_task(&task_id).unwrap()
+        }
+
+        #[tokio::test]
+        async fn filters_retry_ineffective_true_and_combines_with_other_conditions() {
+            let service = TaskService::new();
+            let matched = failed_task(&service, create_request(TASK_TYPE), true).await;
+            failed_task(&service, create_request(TASK_TYPE), false).await;
+            failed_task(&service, create_request(&format!("{TASK_TYPE}-extra")), true).await;
+            let query = TaskListQuery {
+                task_type: Some(TASK_TYPE.to_owned()),
+                statuses: vec![TaskStatus::Failed],
+                tags: HashMap::new(),
+                retry_ineffective: Some(true),
+            };
+
+            let tasks = service.list_tasks(&query);
+
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].task_id(), matched.task_id());
+            assert!(tasks[0].retry_ineffective());
+        }
+
+        #[tokio::test]
+        async fn filters_retry_ineffective_false() {
+            let service = TaskService::new();
+            let deterministic = failed_task(&service, create_request(TASK_TYPE), true).await;
+            let retryable = failed_task(&service, create_request(TASK_TYPE), false).await;
+            let succeeded = service.create_task(create_request(TASK_TYPE), |_, _| Box::pin(async { Ok(()) })).unwrap();
+            service.start(&succeeded.task_id()).unwrap();
+            service.watch(&succeeded.task_id()).await.unwrap();
+            let mut expected = vec![retryable.task_id(), succeeded.task_id()];
+            expected.sort();
+            let query = TaskListQuery {
+                retry_ineffective: Some(false),
+                ..type_query(Some(TASK_TYPE))
+            };
+
+            let tasks = service.list_tasks(&query);
+            let actual: Vec<String> = tasks.into_iter().map(|task| task.task_id()).collect();
+
+            assert_eq!(actual, expected);
+            assert!(!actual.contains(&deterministic.task_id()));
+        }
+
+        #[tokio::test]
+        async fn does_not_restrict_when_retry_ineffective_unset() {
+            let service = TaskService::new();
+            let deterministic = failed_task(&service, create_request(TASK_TYPE), true).await;
+            let retryable = failed_task(&service, create_request(TASK_TYPE), false).await;
+            let mut expected = vec![deterministic.task_id(), retryable.task_id()];
+            expected.sort();
+
+            let tasks = service.list_tasks(&type_query(Some(TASK_TYPE)));
+            let actual: Vec<String> = tasks.into_iter().map(|task| task.task_id()).collect();
+
+            assert_eq!(actual, expected);
         }
     }
 
@@ -824,9 +892,9 @@ mod tests {
             let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
             let (release_tx, release_rx) = oneshot::channel();
             let task = service
-                .create_task(create_request(TASK_TYPE), move |shared, _| {
+                .create_task(create_request(TASK_TYPE), move |task, _| {
                     Box::pin(async move {
-                        shared.lock().unwrap().report_progress(0.6);
+                        task.report_progress(0.6);
                         progress_tx.send(()).unwrap();
                         release_rx.await.unwrap();
                         Ok(())

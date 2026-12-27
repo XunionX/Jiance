@@ -11,6 +11,7 @@
 //! - 执行单卷解压与落位
 //! - 提供读取入口的缓存决策（原包 / 缓存目录 / 发起解压任务）
 //! - 确保同卷至多一个未结束的解压任务，创建后启动并返回任务 id
+//! - 以输入条件哈希标签与重试无效属性筛选同输入的阻断性失败，直接返回该失败错误、不新建任务
 //! - 周期刷写缓存账目并提供退出刷写入口
 //!
 //! 契约：
@@ -18,10 +19,16 @@
 //! - 源缺失且目标存在时登记实际目录；两者缺失时结束本轮迁移
 //! - 新触发使旧循环在当前单卷任务结束后退出，新循环按最新目标重新开始
 //! - 清空目录只停用缓存，不打断已启动迁移；迁移继续收敛到本轮目标
+//! - 解压任务标签记录所属卷 id 与输入条件哈希（内容指纹、缓存目录、容量上限计算）；
+//!   任务详情记录任务信息（卷显示标题、缓存目录、容量上限）
+//! - 同输入条件（哈希一致）的阻断性失败（重试无效：确定性失败与文件读取失败）阻断重复创建，
+//!   输入条件变化自然失效；可重试失败不阻断
 //!
 //! 边界：不执行页面读取。设计见 `docs/大型压缩包图片缓存.md`。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,7 +44,9 @@ use crate::error::AppError;
 use crate::models::compression_cache::CacheDecision;
 use crate::models::compression_cache::{DEFAULT_CACHE_DIR, DEFAULT_CAPACITY_BYTES, DEFAULT_THRESHOLD_BYTES, KEY_CACHE_DIR, KEY_CAPACITY, KEY_THRESHOLD, MODULE_NAME};
 use crate::models::settings::SettingsUpdateHandler;
-use crate::models::task::{CreateTaskRequest, StopSignal, TaskErrorInfo, TaskErrorKind, TaskListQuery, TaskStatus};
+use crate::models::task::{
+    CreateTaskRequest, StopSignal, TaskErrorInfo, TaskErrorKind, TaskHandle, TaskListQuery, TaskStatus, TaskView,
+};
 use crate::models::volume::Volume;
 use crate::models::volume_event::{DeferredTask, EventContext, VolumeContentChangedEvent, VolumeEventHandler, VolumeRemovedEvent};
 use crate::models::volume_kind::VolumeKind;
@@ -57,6 +66,22 @@ const DECOMPRESSION_TASK_TYPE: &str = "decompression";
 
 /// 解压任务标签键：所属卷 id。
 const TAG_VOLUME_ID: &str = "volume_id";
+
+/// 解压任务标签键：解压输入条件的哈希。
+const TAG_CONDITION_HASH: &str = "condition_hash";
+
+/// 计算解压输入条件的哈希：卷内容指纹、缓存目录与容量上限（字节）三元组的 64 位哈希，
+/// 格式化为 16 位小写十六进制字符串。
+///
+/// 同输入必同值，任一字段不同必不同值（哈希碰撞按同输入处理）。
+/// 只保证同一进程内稳定（任务记录随进程消失），不保证跨版本算法稳定。
+fn decompression_condition_hash(volume: &Volume, cache_dir: &str, capacity: u64) -> String {
+    let mut hasher = DefaultHasher::new();
+    volume.content_fingerprint.hash(&mut hasher);
+    cache_dir.hash(&mut hasher);
+    capacity.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -240,39 +265,61 @@ impl CompressionCacheService {
 
     /// 发起该卷的解压任务，返回任务 id。
     ///
-    /// 同卷至多一个未结束任务：按任务类型与 `volume_id` 标签一次查询任务列表后判断：
-    /// 存在未结束任务（`Created` / `Pending` / `Running`）时直接返回该任务 id；
-    /// 否则取最新的失败任务（列表按任务标识升序，即逆序首个 `Failed`）的错误信息，
-    /// 只有文件读取失败才返回该错误；其他失败忽略，继续创建任务重试。
-    /// 均未命中时创建带同一标签的任务，启动成功后返回该任务 id；启动失败时返回错误。
+    /// 同卷至多一个未结束任务：按任务类型、未结束状态与 `volume_id` 标签查询任务列表，
+    /// 命中时直接返回最新一条的任务 id，不看输入条件；
+    /// 否则按任务类型、`Failed` 状态、`volume_id` 与 `condition_hash` 标签及重试无效属性为真
+    /// 查询同输入的阻断性失败，命中时取最新一条的错误直接返回、不新建任务；
+    /// 可重试失败、输入条件不同（哈希不同）的失败不命中，继续创建任务。
+    /// 创建任务时标签写入 `volume_id` 与当前输入条件哈希，`details` 写入任务信息
+    /// （卷显示标题、缓存目录、容量上限）；启动成功后返回该任务 id，启动失败时返回错误。
     /// 全程持有异步创建锁，避免并发请求创建两个任务；缓存目录为空（功能停用）时返回错误。
     /// 启动后不查询、不等待任务执行结束。
     pub async fn start_decompression(&self, volume: &Volume) -> Result<String, TaskErrorInfo> {
-        if self.config.lock().unwrap().cache_dir.is_empty() {
+        let (cache_dir, capacity) = {
+            let config = self.config.lock().unwrap();
+            (config.cache_dir.clone(), config.capacity)
+        };
+        if cache_dir.is_empty() {
             return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
         }
 
         let _guard = self.decompression_guard.lock().await;
 
-        let tags = HashMap::from([(TAG_VOLUME_ID.to_owned(), volume.id.to_string())]);
-        let query = TaskListQuery {
+        let condition_hash = decompression_condition_hash(volume, &cache_dir, capacity);
+        let volume_tag = volume.id.to_string();
+
+        let unfinished_query = TaskListQuery {
             task_type: Some(DECOMPRESSION_TASK_TYPE.to_owned()),
-            statuses: Vec::new(),
-            tags: tags.clone(),
+            statuses: vec![TaskStatus::Created, TaskStatus::Pending, TaskStatus::Running],
+            tags: HashMap::from([(TAG_VOLUME_ID.to_owned(), volume_tag.clone())]),
+            retry_ineffective: None,
         };
-        let views = self.task_service.list_tasks(&query);
-        if let Some(view) = views.iter().find(|view| matches!(view.status(), TaskStatus::Created | TaskStatus::Pending | TaskStatus::Running)) {
+        if let Some(view) = self.task_service.list_tasks(&unfinished_query).last() {
             return Ok(view.task_id());
         }
-        if let Some(error) = views
-            .iter()
-            .rev()
-            .filter(|view| view.status() == TaskStatus::Failed)
-            .find_map(|view| view.error())
-            .filter(|error| error.kind == TaskErrorKind::FileRead)
-        {
+
+        let failed_query = TaskListQuery {
+            task_type: Some(DECOMPRESSION_TASK_TYPE.to_owned()),
+            statuses: vec![TaskStatus::Failed],
+            tags: HashMap::from([
+                (TAG_VOLUME_ID.to_owned(), volume_tag.clone()),
+                (TAG_CONDITION_HASH.to_owned(), condition_hash.clone()),
+            ]),
+            retry_ineffective: Some(true),
+        };
+        if let Some(error) = self.task_service.list_tasks(&failed_query).last().and_then(TaskView::error) {
             return Err(error);
         }
+
+        let tags = HashMap::from([
+            (TAG_VOLUME_ID.to_owned(), volume_tag),
+            (TAG_CONDITION_HASH.to_owned(), condition_hash),
+        ]);
+        let details = serde_json::json!({
+            "volume_title": &volume.display_title,
+            "cache_dir": &cache_dir,
+            "capacity": capacity,
+        });
 
         let service = self.clone();
         let volume_owned = volume.clone();
@@ -283,12 +330,12 @@ impl CompressionCacheService {
                     task_type: DECOMPRESSION_TASK_TYPE.to_owned(),
                     display_name: Some("解压".to_owned()),
                     tags,
-                    details: None,
+                    details: Some(details),
                 },
-                async move |shared_task, signal| {
-                    let result = service.decompress(&volume_owned, signal).await;
+                async move |task, signal| {
+                    let result = service.decompress(&volume_owned, &task, signal).await;
                     if result.is_ok() {
-                        shared_task.lock().unwrap().progress = 1.0;
+                        task.report_progress(1.0);
                     }
                     result
                 },
@@ -307,8 +354,12 @@ impl CompressionCacheService {
     /// 按解压后总大小完成容量准入后，一次导出到临时目录，再重命名发布正式目录并写缓存账目；
     /// 失败时返回错误类型与错误内容，不发布正式目录、不写缓存账目，并清理临时目录。
     /// 卷文件读取类失败返回 `FileRead`，其余失败返回 `Internal`。
+    /// 确定性失败（容量准入拒绝、本地缓存目录的检查 / 清理 / 创建 / 发布）与文件读取类失败
+    /// （打开导出句柄、读取解压后总大小、导出图片）在返回失败前经任务句柄设置任务属性
+    /// `retry_ineffective`（重试无效）；导出句柄准备或导出过程的阻塞任务失败、统计缓存大小、
+    /// 写缓存账目、缓存未启用与停止不置位。
     /// 设计见 `docs/大型压缩包图片缓存.md`。
-    pub(crate) async fn decompress(&self, volume: &Volume, signal: StopSignal) -> Result<(), TaskErrorInfo> {
+    pub(crate) async fn decompress(&self, volume: &Volume, task: &TaskHandle, signal: StopSignal) -> Result<(), TaskErrorInfo> {
         let cache_root = self.config.lock().unwrap().cache_dir.clone();
         if cache_root.is_empty() {
             return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
@@ -328,18 +379,25 @@ impl CompressionCacheService {
             let kind = volume.source_kind;
             let volume_id = volume.id;
             let open_path = source.clone();
+            let task_for_open = task.clone();
             let (handle, size) = tokio::task::spawn_blocking(move || {
-                let handle = export::open(kind, open_path)
-                    .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("打开卷 {volume_id} 的导出句柄失败：{err}")))?;
-                let size = handle
-                    .decompressed_size()
-                    .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("读取卷 {volume_id} 的解压后总大小失败：{err}")))?;
+                let handle = export::open(kind, open_path).map_err(|err| {
+                    task_for_open.report_retry_ineffective();
+                    TaskErrorInfo::new(TaskErrorKind::FileRead, format!("打开卷 {volume_id} 的导出句柄失败：{err}"))
+                })?;
+                let size = handle.decompressed_size().map_err(|err| {
+                    task_for_open.report_retry_ineffective();
+                    TaskErrorInfo::new(TaskErrorKind::FileRead, format!("读取卷 {volume_id} 的解压后总大小失败：{err}"))
+                })?;
                 Ok::<_, TaskErrorInfo>((handle, size))
             })
             .await
             .map_err(|err| TaskErrorInfo::internal(format!("准备卷 {volume_id} 的导出句柄的阻塞任务失败：{err}")))??;
 
-            self.ensure_capacity(volume.id, size).await.map_err(TaskErrorInfo::internal)?;
+            self.ensure_capacity(volume.id, size).await.map_err(|message| {
+                task.report_retry_ineffective();
+                TaskErrorInfo::internal(message)
+            })?;
 
             for (dir, what) in [(&temp, "解压临时目录"), (&final_dir, "残留缓存目录")] {
                 match std::fs::metadata(dir) {
@@ -347,22 +405,35 @@ impl CompressionCacheService {
                         let stale = dir.clone();
                         tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&stale))
                             .await
-                            .map_err(|err| TaskErrorInfo::internal(format!("清理卷 {} 的{what}的阻塞任务失败：{err}", volume.id)))?
-                            .map_err(|err| TaskErrorInfo::internal(format!("清理卷 {} 的{what}失败：{err}", volume.id)))?;
+                            .map_err(|err| {
+                                task.report_retry_ineffective();
+                                TaskErrorInfo::internal(format!("清理卷 {} 的{what}的阻塞任务失败：{err}", volume.id))
+                            })?
+                            .map_err(|err| {
+                                task.report_retry_ineffective();
+                                TaskErrorInfo::internal(format!("清理卷 {} 的{what}失败：{err}", volume.id))
+                            })?;
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
                     Err(err) => {
+                        task.report_retry_ineffective();
                         return Err(TaskErrorInfo::internal(format!("检查卷 {} 的{what}失败：{err}", volume.id)));
                     }
                 }
             }
-            std::fs::create_dir_all(&temp).map_err(|err| TaskErrorInfo::internal(format!("创建卷 {} 的解压临时目录失败：{err}", volume.id)))?;
+            std::fs::create_dir_all(&temp).map_err(|err| {
+                task.report_retry_ineffective();
+                TaskErrorInfo::internal(format!("创建卷 {} 的解压临时目录失败：{err}", volume.id))
+            })?;
 
             let target = temp.clone();
             tokio::task::spawn_blocking(move || handle.export_images(&target))
                 .await
                 .map_err(|err| TaskErrorInfo::internal(format!("导出卷 {} 图片的阻塞任务失败：{err}", volume.id)))?
-                .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("导出卷 {} 图片失败：{err}", volume.id)))?;
+                .map_err(|err| {
+                    task.report_retry_ineffective();
+                    TaskErrorInfo::new(TaskErrorKind::FileRead, format!("导出卷 {} 图片失败：{err}", volume.id))
+                })?;
 
             let size_dir = temp.clone();
             let cached_bytes = tokio::task::spawn_blocking(move || crate::util::fs::directory_size(&size_dir, None))
@@ -376,7 +447,10 @@ impl CompressionCacheService {
                 return Err(TaskErrorInfo::stopped());
             }
 
-            std::fs::rename(&temp, &final_dir).map_err(|err| TaskErrorInfo::internal(format!("发布卷 {} 缓存目录失败：{err}", volume.id)))?;
+            std::fs::rename(&temp, &final_dir).map_err(|err| {
+                task.report_retry_ineffective();
+                TaskErrorInfo::internal(format!("发布卷 {} 缓存目录失败：{err}", volume.id))
+            })?;
 
             self.state
                 .upsert(volume.id, cached_bytes as i64, final_dir.to_string_lossy().into_owned())
@@ -587,7 +661,7 @@ impl CompressionCacheService {
                     tags: HashMap::new(),
                     details: None,
                 },
-                async move |shared_task, _| {
+                async move |task, _| {
                     let result = tokio::task::spawn_blocking(move || {
                         let entries = [move_entry];
                         move_volumes(&entries)
@@ -595,7 +669,7 @@ impl CompressionCacheService {
                     .await;
                     match result {
                         Ok(Ok(())) => {
-                            shared_task.lock().unwrap().report_progress(1.0);
+                            task.report_progress(1.0);
                             Ok(())
                         }
                         Ok(Err(reason)) => Err(TaskErrorInfo::internal(reason)),
@@ -658,5 +732,85 @@ impl SettingsUpdateHandler for CompressionCacheService {
             self.update_capacity(capacity);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造仅用于输入条件哈希计算的卷记录：可指定内容指纹。
+    fn volume(content_fingerprint: Option<&str>) -> Volume {
+        Volume {
+            id: 1,
+            source_path: "/archive/demo.zip".to_owned(),
+            library_root_id: None,
+            path_under_library_root: String::new(),
+            source_kind: VolumeKind::Zip,
+            display_title: "demo".to_owned(),
+            page_count: 1,
+            disk_usage: 0,
+            indexed: 1,
+            failure_mask: 0,
+            mtime_ns: None,
+            volume_stat_sig: None,
+            content_fingerprint: content_fingerprint.map(ToOwned::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    mod decompression_condition_hash {
+        use super::*;
+
+        #[test]
+        fn same_input_yields_same_lowercase_hex_string() {
+            let record = volume(Some("zip:abc"));
+
+            let first = decompression_condition_hash(&record, "/cache", 1024);
+            let second = decompression_condition_hash(&volume(Some("zip:abc")), "/cache", 1024);
+
+            assert_eq!(first, second);
+            assert_eq!(first.len(), 16);
+            assert!(first.chars().all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
+        }
+
+        #[test]
+        fn different_fingerprint_yields_different_hash() {
+            let base = decompression_condition_hash(&volume(Some("zip:abc")), "/cache", 1024);
+            let other = decompression_condition_hash(&volume(Some("zip:def")), "/cache", 1024);
+
+            assert_ne!(base, other);
+        }
+
+        #[test]
+        fn different_cache_dir_yields_different_hash() {
+            let record = volume(Some("zip:abc"));
+
+            let base = decompression_condition_hash(&record, "/cache", 1024);
+            let other = decompression_condition_hash(&record, "/other", 1024);
+
+            assert_ne!(base, other);
+        }
+
+        #[test]
+        fn different_capacity_yields_different_hash() {
+            let record = volume(Some("zip:abc"));
+
+            let base = decompression_condition_hash(&record, "/cache", 1024);
+            let other = decompression_condition_hash(&record, "/cache", 2048);
+
+            assert_ne!(base, other);
+        }
+
+        #[test]
+        fn missing_fingerprint_yields_different_hash_from_string_fingerprint() {
+            let missing = decompression_condition_hash(&volume(None), "/cache", 1024);
+            let empty = decompression_condition_hash(&volume(Some("")), "/cache", 1024);
+            let nonempty = decompression_condition_hash(&volume(Some("zip:abc")), "/cache", 1024);
+
+            assert_ne!(missing, empty);
+            assert_ne!(missing, nonempty);
+        }
     }
 }

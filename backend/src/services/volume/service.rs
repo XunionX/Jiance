@@ -18,7 +18,7 @@ use crate::error::{not_found_or, AppError};
 use crate::models::compression_cache::CacheDecision;
 use crate::models::settings::SettingsModuleRegistration;
 use crate::models::task::{
-    CreateTaskRequest, SharedTask, StopSignal, TaskErrorInfo, TaskErrorKind, TaskListQuery,
+    CreateTaskRequest, StopSignal, TaskErrorInfo, TaskErrorKind, TaskHandle, TaskListQuery,
     TaskStatus,
 };
 use crate::models::volume::{
@@ -724,7 +724,8 @@ impl VolumeService {
     /// 执行，不占用异步执行线程；同卷多页可并行读取。
     /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；
     /// 页越界由读取实现判定并返回 `BadRequest`、原样透传不落位；读 / 解码失败经读失败落位后
-    /// 返回统一错误；解压任务的文件读取失败落 `Open` 位并返回统一错误，其余任务失败为内部错误。
+    /// 返回统一错误；解压任务的文件读取失败落 `Open` 位并返回统一错误，同输入的确定性失败
+    /// 或文件读取失败直接返回该失败错误、不新建任务，其余任务失败为内部错误。
     pub async fn get_page(&self, id: i64, page: usize) -> Result<Access<PageData>, AppError> {
         // 失败位校验在未命中页缓存后进行；
         // 标记后页缓存已清空，页缓存命中只可能是未标记卷的正常缓存页。
@@ -812,7 +813,9 @@ impl VolumeService {
     /// 调用方在任务成功后重试原请求。读页阻塞操作（打开读取实现、读取与解码）在阻塞线程池
     /// 执行，不占用异步执行线程；同卷多页可并行读取。
     /// 错误分层：卷行不存在 `NotFound` 原样透传；已标记失败位返回统一错误；其余读 / 解码
-    /// 失败经读失败落位后返回统一错误。返回数据按页号升序，可能少于请求页数（到达卷末）。
+    /// 失败经读失败落位后返回统一错误；解压任务的文件读取失败落 `Open` 位并返回统一错误，
+    /// 同输入的确定性失败或文件读取失败直接返回该失败错误、不新建任务，其余任务失败为内部错误。
+    /// 返回数据按页号升序，可能少于请求页数（到达卷末）。
     pub async fn get_pages(
         &self,
         id: i64,
@@ -992,6 +995,7 @@ impl VolumeService {
             task_type: Some(THUMBNAIL_GENERATION_TASK_TYPE.to_owned()),
             statuses: vec![TaskStatus::Created, TaskStatus::Pending, TaskStatus::Running],
             tags: HashMap::new(),
+            retry_ineffective: None,
         };
         if !self.task_service.list_tasks(&unfinished_query).is_empty() {
             return Err(AppError::Conflict("缩略图生成任务已在执行中".into()));
@@ -1008,8 +1012,8 @@ impl VolumeService {
                     serde_json::json!({ "max_edge": params.0, "jpeg_quality": params.1 }),
                 ),
             },
-            move |shared, signal| async move {
-                service.run_thumbnail_batch(params, shared, signal).await
+            move |task, signal| async move {
+                service.run_thumbnail_batch(params, task, signal).await
             },
         )?;
         self.task_service.start(&view.task_id())?;
@@ -1027,7 +1031,7 @@ impl VolumeService {
     async fn run_thumbnail_batch(
         &self,
         params: (u32, u8),
-        shared: SharedTask,
+        task: TaskHandle,
         signal: StopSignal,
     ) -> Result<(), TaskErrorInfo> {
         let mut on_disk: Vec<String> = Vec::new();
@@ -1078,7 +1082,7 @@ impl VolumeService {
                 break;
             }
             let svc = self.clone();
-            let task = Arc::clone(&shared);
+            let task = task.clone();
             let completed = Arc::clone(&completed);
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
@@ -1094,9 +1098,7 @@ impl VolumeService {
                 }
                 let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
                 if total > 0 {
-                    task.lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .report_progress(done as f64 / total as f64);
+                    task.report_progress(done as f64 / total as f64);
                 }
             }));
         }
@@ -1108,10 +1110,7 @@ impl VolumeService {
             return Err(TaskErrorInfo::stopped());
         }
         if total == 0 {
-            shared
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .report_progress(1.0);
+            task.report_progress(1.0);
         }
 
         log::info!("批量缩略图生成结束");

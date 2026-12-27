@@ -13,7 +13,10 @@
  * - 缓存目录位于库根之外，由用例自建自删；设置改动在 finally 恢复
  * - 解压任务经 /api/tasks/query 按 volume_id 标签取用，不依赖任务列表位置
  * - 解压成功完成的任务进度为 1（progress === 1），失败任务保持已上报进度 0
- * - 前端重试：单页经 SmartImage 的 202 轮询重取、行填充经 RowFillMode 的 202 重试
+ * - 任务属性 retry_ineffective：确定性失败与文件读取失败为 true、成功任务为 false；
+ *   列表查询可按该属性筛选
+ * - 前端重试：读页返回 202 后不查询任务，按固定 5 秒间隔重复原请求直至拿到页批或失败；
+ *   单页图片与行填充批量取页同一口径，全过程不应出现 `/api/tasks/` 请求
  * - 前置：共享组根由 `ensureSharedRoots` 自愈注册；本文件全部卷为私有根自造并在用例内清理
  */
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
@@ -34,6 +37,7 @@ import {
   waitImageLoaded,
   readCompressionCacheRows,
   type APIRequestContext,
+  type Page,
   type CompressionCacheDbRow,
 } from '../fixtures';
 import { buildNoisePng, buildPng, buildStoredZip } from '../fixtures/data/builders';
@@ -99,6 +103,7 @@ interface TaskJson {
   status: string;
   progress: number;
   failure_reason: string | null;
+  retry_ineffective: boolean;
   tags: Record<string, string>;
   details?: unknown;
 }
@@ -172,6 +177,38 @@ function buildLargeZipEntries(prefix: string, smallPages = 2): Array<{ name: str
       data: buildPng(100, 150, [20 + i * 30, 120, 200]),
     })),
   ];
+}
+
+/** 1 GiB：容量上限设置的最小合法值。 */
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * 构造「解压后声明总大小超过容量上限」的 stored zip（不实际写出超限字节）。
+ *
+ * 构造方式：先按真实小数据构造 stored zip，再把中央目录中 `declaredName` 条目的未压缩大小
+ * 声明改为 `declaredBytes`（本地文件头与条目实际数据保持原样）——解压前容量准入只汇总中央
+ * 目录声明的解压后总大小，因此无需写出 >1 GiB 的测试文件也能触发容量超限。
+ */
+function buildOverCapacityZip(
+  entries: ReadonlyArray<{ name: string; data: Buffer }>,
+  declaredName: string,
+  declaredBytes: number,
+): Buffer {
+  const zip = buildStoredZip([...entries]);
+  const eocd = zip.length - 22;
+  let off = zip.readUInt32LE(eocd + 16);
+  while (off < eocd) {
+    const nameLen = zip.readUInt16LE(off + 28);
+    const extraLen = zip.readUInt16LE(off + 30);
+    const commentLen = zip.readUInt16LE(off + 32);
+    const name = zip.subarray(off + 46, off + 46 + nameLen).toString('utf8');
+    if (name === declaredName) {
+      zip.writeUInt32LE(declaredBytes, off + 24);
+      return zip;
+    }
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error(`中央目录中未找到条目 ${declaredName}`);
 }
 
 // --------------------------- 账目 ---------------------------
@@ -327,8 +364,9 @@ test.describe('缓存读取决策', () => {
    * 正常 - 已索引卷未就绪时读页应该返回 202 且解压成功后可从缓存目录读页
    * 场景：缓存目录已配置，读取大卷首页（首次未就绪）
    * 预期：202 携带任务 id，任务类型 decompression、标签含 volume_id；任务成功后正式缓存目录与
-   *       账目就绪，重试同一页 200 且字节一致；再次读页不新增任务（已就绪）
-   * 覆盖：docs/大型压缩包图片缓存.md「创建解压任务并返回 202」「账目就绪时直接读缓存目录」
+   *       账目就绪、retry_ineffective 为 false，重试同一页 200 且字节一致；再次读页不新增任务（已就绪）
+   * 覆盖：docs/大型压缩包图片缓存.md「创建解压任务并返回 202」「账目就绪时直接读缓存目录」；
+   *       docs/任务系统.md 的 TaskVo 重试无效属性（成功任务为否）
    */
   test('正常 - 已索引卷未就绪时读页应该返回 202 且解压成功后从缓存目录读页', async ({ request }) => {
     const original = await readSettings(request);
@@ -352,12 +390,14 @@ test.describe('缓存读取决策', () => {
       expect(tasks.map((t) => t.task_id)).toEqual([first.taskId]);
       expect(tasks[0]!.task_type).toBe('decompression');
       expect(tasks[0]!.display_name).toBe('解压');
-      expect(tasks[0]!.tags).toEqual({ volume_id: String(vol.id) });
+      expect(tasks[0]!.tags.volume_id, '任务标签应记录所属卷 id').toBe(String(vol.id));
+      expect(tasks[0]!.tags.condition_hash, '任务标签应记录输入条件哈希').toBeTruthy();
 
       const finalTask = await waitTask(request, first.taskId!);
       expect(finalTask.status).toBe('succeeded');
       expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
       expect(finalTask.failure_reason, '成功任务无失败原因').toBeNull();
+      expect(finalTask.retry_ineffective, '成功任务重试无效属性应为否').toBe(false);
 
       // 正式目录与账目就绪（设置值经后端 canonicalize 后落账目）
       const volumeDir = join(realpathSync(cacheDir), String(vol.id));
@@ -510,7 +550,8 @@ test.describe('批量取页重试', () => {
       expect(tasks.map((t) => t.task_id)).toEqual([firstBody.task_id]);
       expect(tasks[0]!.task_type).toBe('decompression');
       expect(tasks[0]!.display_name).toBe('解压');
-      expect(tasks[0]!.tags).toEqual({ volume_id: String(vol.id) });
+      expect(tasks[0]!.tags.volume_id, '任务标签应记录所属卷 id').toBe(String(vol.id));
+      expect(tasks[0]!.tags.condition_hash, '任务标签应记录输入条件哈希').toBeTruthy();
       const finalTask = await waitTask(request, firstBody.task_id!);
       expect(finalTask.status).toBe('succeeded');
       expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
@@ -542,10 +583,10 @@ test.describe('解压任务失败', () => {
   /**
    * 异常 - 解压任务文件读取失败时应该回传 failure_reason 并使卷不可用
    * 场景：大 zip 卷入库后原地替换为损坏字节（仍超过阈值），读页触发解压
-   *   - 任务 failed，对外 JSON 的 failure_reason 非空、无内部 error 字段
+   *   - 任务 failed，对外 JSON 的 failure_reason 非空、retry_ineffective 为 true、无内部 error 字段
    *   - 重试读页 500「已标记为不可用」，卷落位失败，且不重复创建任务
-   * 覆盖：docs/任务系统.md 的 TaskVo failure_reason 形态；docs/大型压缩包图片缓存.md
-   *       「file_read 失败回传，不回退直读原包、不自动重试」
+   * 覆盖：docs/任务系统.md 的 TaskVo failure_reason 与 retry_ineffective 属性；
+   *       docs/大型压缩包图片缓存.md「文件读取失败标重试无效、读页落卷不可用位、不自动重试」
    */
   test('异常 - 解压任务文件读取失败时应该回传 failure_reason 并使卷不可用', async ({ request }) => {
     const original = await readSettings(request);
@@ -571,6 +612,7 @@ test.describe('解压任务失败', () => {
       expect(finalTask.progress, '失败任务保持已上报进度 0').toBe(0);
       expect(typeof finalTask.failure_reason, '失败任务 failure_reason 应为字符串').toBe('string');
       expect(finalTask.failure_reason!.length).toBeGreaterThan(0);
+      expect(finalTask.retry_ineffective, '文件读取失败任务应标重试无效').toBe(true);
       expect(finalTask).not.toHaveProperty('error');
 
       const retry = await readPage(request, vol.id, 0);
@@ -583,6 +625,144 @@ test.describe('解压任务失败', () => {
       expect((await volumeTasks(request, vol.id)).length, '失败后不重复建任务').toBe(1);
     } finally {
       await restoreSettings(request, original, ['compression_cache.cache_dir', 'compression_cache.threshold']);
+      await cleanupPrivateRoot(request, priv);
+      removeCacheDir(cacheDir);
+    }
+  });
+
+  /**
+   * 异常 - 解压任务容量超限确定性失败时读页应该直接返回失败且不再新建任务
+   * 场景：容量上限 1 GiB、阈值 1 MiB，大卷解压后声明总大小超过 1 GiB（中央目录声明，不写出
+   *   超限字节，见 buildOverCapacityZip）；首次读页触发解压
+   * 预期：首读 202；任务失败且 failure_reason 含容量上限原因、retry_ineffective 为 true、
+   *   tags 记录 volume_id 与 condition_hash、details 记录任务信息（volume_title / cache_dir / capacity）；
+   *   按 retry_ineffective 查询筛选 true 命中该任务、false 不命中、不带时命中；重读同一页 500 且
+   *   error 含原因；该卷解压任务数仍为 1（不新建任务）
+   * 覆盖：docs/大型压缩包图片缓存.md「解压任务接入」中输入条件哈希标签、任务信息 details 与
+   *   确定性失败阻断重试、「解压与落位」容量准入拒绝触发点；docs/任务系统.md 的 TaskListQuery 重试无效筛选
+   */
+  test('异常 - 解压任务容量超限确定性失败时读页应该直接返回失败且不再新建任务', async ({ request }) => {
+    const original = await readSettings(request);
+    const cacheDir = createCacheDir('deterministic-capacity');
+    const priv = await createPrivateRoot(request, 'priv-compression-cache__deterministic-capacity');
+    try {
+      await patchSettings(request, {
+        'compression_cache.cache_dir': cacheDir,
+        'compression_cache.threshold': String(THRESHOLD),
+        'compression_cache.capacity': String(GIB),
+      });
+      const declaredName = `${priv.name}__declared_big.bin`;
+      const entries = [
+        ...buildLargeZipEntries(priv.name),
+        { name: declaredName, data: Buffer.from('padding') },
+      ];
+      priv.addZipVolume('big', { bytes: buildOverCapacityZip(entries, declaredName, GIB + 1) });
+      expect(await priv.sync()).toBe(1);
+      const vol = await priv.resolveVolume('big');
+
+      const first = await readPage(request, vol.id, 0);
+      expect(first.status, '未就绪首读应 202').toBe(202);
+      expect(first.taskId).toBeTruthy();
+
+      const finalTask = await waitTask(request, first.taskId!);
+      expect(finalTask.status).toBe('failed');
+      expect(finalTask.failure_reason, '失败原因应含容量上限原因').toContain('超过缓存容量上限');
+      expect(finalTask.retry_ineffective, '确定性失败任务应标重试无效').toBe(true);
+      expect(finalTask.tags.volume_id, '任务标签应记录所属卷 id').toBe(String(vol.id));
+      expect(typeof finalTask.tags.condition_hash, '任务标签应记录输入条件哈希').toBe('string');
+      expect(finalTask.tags.condition_hash!.length).toBeGreaterThan(0);
+      const details = finalTask.details as Record<string, unknown>;
+      expect(typeof details.volume_title, 'details 应记录卷显示标题').toBe('string');
+      expect((details.volume_title as string).length).toBeGreaterThan(0);
+      expect(details.cache_dir, 'details 应记录当前缓存目录').toBe(realpathSync(cacheDir));
+      expect(details.capacity, 'details 应记录当前容量上限').toBe(GIB);
+      expect(Object.keys(details).sort(), 'details 仅记录任务信息三键').toEqual([
+        'cache_dir',
+        'capacity',
+        'volume_title',
+      ]);
+
+      const filtered = {
+        task_type: 'decompression',
+        tags: { volume_id: String(vol.id) },
+      };
+      const retryIneffective = await queryTasks(request, { ...filtered, retry_ineffective: true });
+      expect(
+        retryIneffective.map((task) => task.task_id),
+        '按 retry_ineffective=true 筛选应命中该任务',
+      ).toEqual([first.taskId]);
+      const retryEffective = await queryTasks(request, { ...filtered, retry_ineffective: false });
+      expect(retryEffective, '按 retry_ineffective=false 筛选不应命中该任务').toEqual([]);
+      const unfiltered = await queryTasks(request, filtered);
+      expect(
+        unfiltered.map((task) => task.task_id),
+        '不带 retry_ineffective 筛选应命中该任务',
+      ).toEqual([first.taskId]);
+
+      const retry = await readPage(request, vol.id, 0);
+      expect(retry.status, '同输入确定性失败应直接返回失败错误').toBe(500);
+      expect((JSON.parse(retry.body.toString()) as { error: string }).error).toContain('超过缓存容量上限');
+      expect((await volumeTasks(request, vol.id)).length, '同输入确定性失败后不新建任务').toBe(1);
+    } finally {
+      await restoreSettings(request, original, [
+        'compression_cache.cache_dir',
+        'compression_cache.threshold',
+        'compression_cache.capacity',
+      ]);
+      await cleanupPrivateRoot(request, priv);
+      removeCacheDir(cacheDir);
+    }
+  });
+
+  /**
+   * 正常 - 容量上限调大后读页应该重新创建解压任务
+   * 场景：容量上限 1 GiB 下解压任务因声明总大小超限失败后，把容量上限调大到 2 GiB 再读页
+   * 预期：容量调大前任务失败；调大后读页返回 202 且新 task_id 不同于旧任务、新任务 tags.condition_hash 与旧任务不同
+   * 覆盖：docs/大型压缩包图片缓存.md「解压任务接入」中输入条件变化（容量变更）使 condition_hash 变化、旧失败不再命中
+   */
+  test('正常 - 容量上限调大后读页应该重新创建解压任务', async ({ request }) => {
+    const original = await readSettings(request);
+    const cacheDir = createCacheDir('capacity-raised');
+    const priv = await createPrivateRoot(request, 'priv-compression-cache__capacity-raised');
+    try {
+      await patchSettings(request, {
+        'compression_cache.cache_dir': cacheDir,
+        'compression_cache.threshold': String(THRESHOLD),
+        'compression_cache.capacity': String(GIB),
+      });
+      const declaredName = `${priv.name}__declared_big.bin`;
+      const entries = [
+        ...buildLargeZipEntries(priv.name),
+        { name: declaredName, data: Buffer.from('padding') },
+      ];
+      priv.addZipVolume('big', { bytes: buildOverCapacityZip(entries, declaredName, GIB + 1) });
+      expect(await priv.sync()).toBe(1);
+      const vol = await priv.resolveVolume('big');
+
+      const first = await readPage(request, vol.id, 0);
+      expect(first.status).toBe(202);
+      const firstTask = await waitTask(request, first.taskId!);
+      expect(firstTask.status).toBe('failed');
+      const firstHash = firstTask.tags.condition_hash;
+      expect(typeof firstHash, '旧任务应记录输入条件哈希').toBe('string');
+      expect(firstHash!.length).toBeGreaterThan(0);
+
+      await patchSettings(request, { 'compression_cache.capacity': String(GIB * 2) });
+
+      const second = await readPage(request, vol.id, 0);
+      expect(second.status, '容量调大后应重新创建解压任务').toBe(202);
+      expect(second.taskId).toBeTruthy();
+      expect(second.taskId, '新任务 id 应不同于旧任务').not.toBe(first.taskId);
+      // 等新任务终止，避免后台任务落在清理窗口内
+      const secondTask = await waitTask(request, second.taskId!);
+      expect(secondTask.tags.condition_hash, '新任务输入条件哈希应不同于旧任务').toBeTruthy();
+      expect(secondTask.tags.condition_hash).not.toBe(firstHash);
+    } finally {
+      await restoreSettings(request, original, [
+        'compression_cache.cache_dir',
+        'compression_cache.threshold',
+        'compression_cache.capacity',
+      ]);
       await cleanupPrivateRoot(request, priv);
       removeCacheDir(cacheDir);
     }
@@ -686,14 +866,38 @@ test.describe('缓存失效清理', () => {
   });
 });
 
+/** 前端读取期间采集到的读页响应与任务接口请求。 */
+interface ReaderTraffic {
+  readonly pageResponses: Array<{ url: string; method: string; status: number }>;
+  readonly taskRequests: string[];
+}
+
+/** 监听页面的读页响应与任务接口请求（断言循环取页与不查询任务系统）。 */
+function recordReaderTraffic(page: Page, volumeId: number): ReaderTraffic {
+  const pageResponses: ReaderTraffic['pageResponses'] = [];
+  const taskRequests: string[] = [];
+  const pagePrefix = `/api/volumes/${volumeId}/pages`;
+  page.on('request', (req) => {
+    if (req.url().includes('/api/tasks/')) taskRequests.push(req.url());
+  });
+  page.on('response', (res) => {
+    if (res.url().includes(pagePrefix)) {
+      pageResponses.push({ url: res.url(), method: res.request().method(), status: res.status() });
+    }
+  });
+  return { pageResponses, taskRequests };
+}
+
 test.describe('前端读取重试', () => {
   /**
-   * 正常 - 阅读器在页面读取返回 202 后应该等待解压任务并显示图片
+   * 正常 - 阅读器在页面读取返回 202 后应该循环取图并显示图片
    * 场景：缓存目录已配置，阅读器打开大卷首页（页面请求首次返回 202）
-   * 预期：页面请求出现 202，随后图片组件进入 static/ready 且 <img> 实际加载成功
-   * 覆盖：SmartImage 的 202 → waitForTask → 重新取图链路
+   * 预期：无 /api/tasks/ 请求；页面地址先 202 后再次请求返回 200；SmartImage 就绪且
+   *   <img> 实际加载成功；该卷解压任务仍只有 1 个且成功
+   * 覆盖：docs/大型压缩包图片缓存.md「使用指南」的 202 固定 5 秒间隔重复原请求；
+   *   docs/卷管理.md「单页取用」
    */
-  test('正常 - 阅读器在页面读取返回 202 后应该等待解压任务并显示图片', async ({ page, request }) => {
+  test('正常 - 阅读器在页面读取返回 202 后应该循环取图并显示图片', async ({ page, request }) => {
     const original = await readSettings(request);
     const cacheDir = createCacheDir('reader-page-retry');
     const priv = await createPrivateRoot(request, 'priv-compression-cache__reader-page-retry');
@@ -706,20 +910,26 @@ test.describe('前端读取重试', () => {
       expect(await priv.sync()).toBe(1);
       const vol = await priv.resolveVolume('readerbig');
 
-      const accepted = page.waitForResponse(
-        (r) =>
-          r.url().includes(`/api/volumes/${vol.id}/pages/`) &&
-          r.request().method() === 'GET' &&
-          r.status() === 202,
-        { timeout: 15_000 },
-      );
+      const traffic = recordReaderTraffic(page, vol.id);
       await openVolumeInReader(page, vol.id, 'readerbig');
-      await accepted;
 
       const ready = page.locator('[data-testid="smart-image"][data-kind="static"][data-load-state="ready"]');
-      await expect(ready.first(), '等待解压任务后图片应就绪').toBeVisible({ timeout: 15_000 });
+      await expect(ready.first(), '循环取图拿到图片后应就绪').toBeVisible({ timeout: 15_000 });
       const img = ready.first().locator('img').first();
       expect(await waitImageLoaded(img), '图片应实际加载成功').toBe(true);
+
+      const pagePrefix = `${BASE_URL}/api/volumes/${vol.id}/pages/`;
+      const reads = traffic.pageResponses.filter(
+        (r) => r.method === 'GET' && r.url.includes(pagePrefix),
+      );
+      const first202 = reads.findIndex((r) => r.status === 202);
+      expect(first202, '页面读取首次应返回 202').toBeGreaterThanOrEqual(0);
+      const retried200 = reads.findIndex(
+        (r, i) => i > first202 && r.url === reads[first202]!.url && r.status === 200,
+      );
+      expect(retried200, '应重试同一页面地址并拿到 200').toBeGreaterThan(first202);
+
+      expect(traffic.taskRequests, '前端不应查询 /api/tasks/').toEqual([]);
 
       const tasks = await volumeTasks(request, vol.id);
       expect(tasks.length, '大卷应只创建一个解压任务').toBe(1);
@@ -734,12 +944,14 @@ test.describe('前端读取重试', () => {
   });
 
   /**
-   * 正常 - 行填充模式在批量取页返回 202 后应该等待解压任务并渲染行
+   * 正常 - 行填充模式在批量取页返回 202 后应该循环取图并渲染行
    * 场景：预置显示模式 row_fill 后打开大卷（批量取页首次返回 202）
-   * 预期：批量取页出现 202，随后行容器出现行与页，且行内图片实际加载成功
-   * 覆盖：RowFillMode 的 202 → waitForTask → 重试同一请求链路
+   * 预期：无 /api/tasks/ 请求；批量取页 202 后同地址再次请求返回 200；行与行内图片渲染
+   *   成功且图片实际加载；该卷解压任务仍只有 1 个且成功
+   * 覆盖：docs/显示模式.md 行填充「特有边界」的批量取页 202 重复请求同一页批；
+   *   docs/卷管理.md「批量取用」
    */
-  test('正常 - 行填充模式在批量取页返回 202 后应该等待解压任务并渲染行', async ({ page, request }) => {
+  test('正常 - 行填充模式在批量取页返回 202 后应该循环取图并渲染行', async ({ page, request }) => {
     const original = await readSettings(request);
     const cacheDir = createCacheDir('reader-batch-retry');
     const priv = await createPrivateRoot(request, 'priv-compression-cache__reader-batch-retry');
@@ -756,20 +968,26 @@ test.describe('前端读取重试', () => {
       await page.waitForLoadState('networkidle');
       await seedSettings(page, { 'reader.display_mode': 'row_fill' }, { merge: true });
 
-      const accepted = page.waitForResponse(
-        (r) =>
-          r.url().includes(`/api/volumes/${vol.id}/pages`) &&
-          r.request().method() === 'POST' &&
-          r.status() === 202,
-        { timeout: 15_000 },
-      );
+      const traffic = recordReaderTraffic(page, vol.id);
       await openVolumeInReader(page, vol.id, 'batchbig');
-      await accepted;
 
       const rows = page.locator('[data-testid="row-fill-row"]');
-      await expect(rows.first(), '等待解压任务后应渲染行').toBeVisible({ timeout: 15_000 });
+      await expect(rows.first(), '循环取图拿到页批后应渲染行').toBeVisible({ timeout: 15_000 });
       const pageImg = rows.first().locator('[data-testid="row-fill-page"] img').first();
       expect(await waitImageLoaded(pageImg), '行内图片应实际加载成功').toBe(true);
+
+      const batchUrl = `${BASE_URL}/api/volumes/${vol.id}/pages`;
+      const batchCalls = traffic.pageResponses.filter(
+        (r) => r.method === 'POST' && r.url === batchUrl,
+      );
+      const first202 = batchCalls.findIndex((r) => r.status === 202);
+      expect(first202, '批量取页首次应返回 202').toBeGreaterThanOrEqual(0);
+      const retried200 = batchCalls.findIndex(
+        (r, i) => i > first202 && r.url === batchUrl && r.status === 200,
+      );
+      expect(retried200, '同地址批量取页应再次请求并拿到 200').toBeGreaterThan(first202);
+
+      expect(traffic.taskRequests, '前端不应查询 /api/tasks/').toEqual([]);
 
       const tasks = await volumeTasks(request, vol.id);
       expect(tasks.length, '大卷应只创建一个解压任务').toBe(1);
@@ -778,6 +996,69 @@ test.describe('前端读取重试', () => {
       expect(finalTask.progress, '解压成功任务进度应为 1').toBe(1);
     } finally {
       await restoreSettings(request, original, ['compression_cache.cache_dir', 'compression_cache.threshold']);
+      await cleanupPrivateRoot(request, priv);
+      removeCacheDir(cacheDir);
+    }
+  });
+
+  /**
+   * 异常 - 阅读器在解压确定性失败后应该循环取图到失败并呈现加载失败
+   * 场景：容量上限 1 GiB、阈值 1 MiB，打开解压后声明总大小超过容量上限的大卷阅读器
+   *   （中央目录声明，不写出超限字节，见 buildOverCapacityZip）
+   * 预期：无 /api/tasks/ 请求；页面地址先 202，重试后得到失败响应；SmartImage 进入
+   *   data-load-state="failed"；该卷解压任务仍只有 1 个（失败态）
+   * 覆盖：docs/大型压缩包图片缓存.md「使用指南」的 202 固定 5 秒间隔重复原请求与失败呈现；
+   *   「功能行为设计」的确定性失败不新建任务
+   */
+  test('异常 - 阅读器在解压确定性失败后应该循环取图到失败并呈现加载失败', async ({ page, request }) => {
+    const original = await readSettings(request);
+    const cacheDir = createCacheDir('reader-deterministic-fail');
+    const priv = await createPrivateRoot(request, 'priv-compression-cache__reader-deterministic-fail');
+    try {
+      await patchSettings(request, {
+        'compression_cache.cache_dir': cacheDir,
+        'compression_cache.threshold': String(THRESHOLD),
+        'compression_cache.capacity': String(GIB),
+      });
+      const declaredName = `${priv.name}__declared_big.bin`;
+      const entries = [
+        ...buildLargeZipEntries(priv.name, 2),
+        { name: declaredName, data: Buffer.from('padding') },
+      ];
+      priv.addZipVolume('readerfail', { bytes: buildOverCapacityZip(entries, declaredName, GIB + 1) });
+      expect(await priv.sync()).toBe(1);
+      const vol = await priv.resolveVolume('readerfail');
+
+      const traffic = recordReaderTraffic(page, vol.id);
+      await openVolumeInReader(page, vol.id, 'readerfail');
+
+      await expect(
+        page.locator('[data-testid="smart-image"]').first(),
+        '循环取图拿到失败响应后应呈现加载失败',
+      ).toHaveAttribute('data-load-state', 'failed', { timeout: 15_000 });
+
+      const pagePrefix = `${BASE_URL}/api/volumes/${vol.id}/pages/`;
+      const reads = traffic.pageResponses.filter(
+        (r) => r.method === 'GET' && r.url.includes(pagePrefix),
+      );
+      const first202 = reads.findIndex((r) => r.status === 202);
+      expect(first202, '页面读取首次应返回 202').toBeGreaterThanOrEqual(0);
+      const retriedFail = reads.findIndex(
+        (r, i) => i > first202 && r.url === reads[first202]!.url && r.status >= 400,
+      );
+      expect(retriedFail, '重试同一页面地址应得到失败响应').toBeGreaterThan(first202);
+
+      expect(traffic.taskRequests, '前端不应查询 /api/tasks/').toEqual([]);
+
+      const tasks = await volumeTasks(request, vol.id);
+      expect(tasks.length, '大卷应只创建一个解压任务').toBe(1);
+      expect(tasks[0]!.status, '解压任务应为失败态').toBe('failed');
+    } finally {
+      await restoreSettings(request, original, [
+        'compression_cache.cache_dir',
+        'compression_cache.threshold',
+        'compression_cache.capacity',
+      ]);
       await cleanupPrivateRoot(request, priv);
       removeCacheDir(cacheDir);
     }

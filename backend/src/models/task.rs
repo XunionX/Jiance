@@ -6,10 +6,10 @@
 //! 能力：
 //! - 任务状态、进度、查询条件与错误信息
 //! - 创建任务请求数据
-//! - 任务共享状态引用与实时只读视图
+//! - 任务句柄与实时只读视图
 //! - 任务服务错误
 //!
-//! 契约：共享任务状态只经只读视图访问，不暴露可变入口；行为定义见 docs/任务系统.md。
+//! 契约：共享任务状态的并发访问由任务句柄的方法封装（内部加锁），外部不接触底层任务状态；只读视图经句柄只读借访问读取，行为定义见 docs/任务系统.md。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,37 +48,27 @@ pub enum TaskStatus {
     Failed,
 }
 
-/// 任务失败或停止的错误信息：错误类型、错误内容与重试是否无效标注。
-///
-/// `retry_ineffective`（是否重试无效 / 确定性失败：重试必然同样失败）由任务创建者填写，
-/// 默认 `false`；任务系统只存储透传、不解释该标注。
+/// 任务失败或停止的错误信息：错误类型与错误内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskErrorInfo {
     /// 错误类型。
     pub kind: TaskErrorKind,
     /// 错误内容。
     pub message: String,
-    /// 是否重试无效（确定性失败：重试必然同样失败）；由任务创建者填写。
-    pub retry_ineffective: bool,
 }
 
 impl TaskErrorInfo {
-    /// 构造错误信息，只填必填的错误类型与错误内容；`retry_ineffective` 默认 `false`，
-    /// 需要标注重试无效的调用方自行置位。
     pub fn new(kind: TaskErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
-            retry_ineffective: false,
         }
     }
 
-    /// 构造内部错误；重试是否无效默认否。
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(TaskErrorKind::Internal, message)
     }
 
-    /// 构造任务已停止的错误；重试是否无效默认否。
     pub fn stopped() -> Self {
         Self::new(TaskErrorKind::Stopped, "任务已停止")
     }
@@ -125,6 +115,7 @@ pub enum TaskError {
 /// 未设置的 `task_type` 不限制任务类型；设置后按任务类型精确匹配。
 /// `statuses` 为空不限制状态；多个状态取并集，命中任一状态即保留。
 /// `tags` 为空不限制标签；非空时任务标签必须包含全部键值对。
+/// 未设置的 `retry_ineffective` 不限制；设置后按任务的重试无效属性精确匹配。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskListQuery {
     /// 可选的任务类型筛选条件。
@@ -135,6 +126,9 @@ pub struct TaskListQuery {
     /// 标签筛选条件；空 map 表示不限制，非空时要求任务标签包含全部键值对。
     #[serde(default)]
     pub tags: HashMap<String, String>,
+    /// 重试是否无效筛选条件；未设置不限制，设置后按任务属性精确匹配。
+    #[serde(default)]
+    pub retry_ineffective: Option<bool>,
 }
 
 /// 任务的内部状态数据，由任务服务管理并包装为只读投影。
@@ -152,6 +146,8 @@ pub(crate) struct Task {
     pub(crate) progress: f64,
     /// 失败或停止的错误信息；未失败时为空。
     pub(crate) error: Option<TaskErrorInfo>,
+    /// 是否重试无效（确定性失败：重试必然同样失败）；未失败、停止与 panic 为 false。
+    pub(crate) retry_ineffective: bool,
     /// 创建时确定的标签；创建后只读。
     pub(crate) tags: HashMap<String, String>,
     /// 由任务类型解释的详情。
@@ -161,67 +157,145 @@ pub(crate) struct Task {
 impl Task {
     /// 幂等上报进度：仅 `Running` 状态写入，入参钳位到 `0.0..=1.0`；非 `Running`
     /// （含 `Created`、`Pending` 与已终止状态）静默忽略，重复调用无副作用，不改变状态、不触发通知。
-    pub(crate) fn report_progress(&mut self, progress: f64) {
+    fn report_progress(&mut self, progress: f64) {
         if self.status == TaskStatus::Running {
             self.progress = progress.clamp(0.0, 1.0);
         }
     }
+
+    /// 幂等设置任务属性 `retry_ineffective`（是否重试无效 / 确定性失败：重试必然同样失败）：
+    /// 仅 `Running` 状态置 `true`；非 `Running`（含 `Created`、`Pending` 与已终止状态）
+    /// 静默忽略，重复调用无副作用，不清除已置位的属性。
+    fn report_retry_ineffective(&mut self) {
+        if self.status == TaskStatus::Running {
+            self.retry_ineffective = true;
+        }
+    }
 }
 
-/// 单条任务的共享状态引用。
-pub(crate) type SharedTask = Arc<Mutex<Task>>;
+/// 任务句柄：内部持有共享任务状态并封装并发访问，所有读写经其方法完成。
+#[derive(Debug, Clone)]
+pub(crate) struct TaskHandle {
+    state: Arc<Mutex<Task>>,
+}
 
-/// 持有共享任务状态引用的实时只读视图。
+impl TaskHandle {
+    pub(crate) fn new(task: Task) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(task)),
+        }
+    }
+
+    /// 幂等上报进度：仅 `Running` 状态写入，入参钳位到 `0.0..=1.0`；非 `Running` 静默忽略。
+    pub(crate) fn report_progress(&self, progress: f64) {
+        let mut task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        task.report_progress(progress);
+    }
+
+    /// 幂等设置任务属性 `retry_ineffective`：仅 `Running` 状态置 `true`；非 `Running` 静默忽略。
+    pub(crate) fn report_retry_ineffective(&self) {
+        let mut task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        task.report_retry_ineffective();
+    }
+
+    /// 进入运行状态：当前状态为 `Created` / `Pending` 时置 `Running` 并归零进度，返回 `true`；
+    /// 其余状态不改数据并返回 `false`。
+    pub(crate) fn begin_running(&self) -> bool {
+        let mut task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(task.status, TaskStatus::Created | TaskStatus::Pending) {
+            task.status = TaskStatus::Running;
+            task.progress = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 按执行结果收敛任务：仅 `Running` 状态生效——成功置 `Succeeded` 且清空错误，
+    /// 失败置 `Failed` 且写入错误（`retry_ineffective` 保持闭包写入值）；非 `Running` 不改数据。
+    pub(crate) fn finish(&self, result: Result<(), TaskErrorInfo>) {
+        let mut task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if task.status != TaskStatus::Running {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                task.status = TaskStatus::Succeeded;
+                task.error = None;
+            }
+            Err(error) => {
+                task.status = TaskStatus::Failed;
+                task.error = Some(error);
+            }
+        }
+    }
+
+    /// 停止未开始的任务：仅 `Created` / `Pending` 置 `Failed`、记录停止原因并清除重试无效属性；
+    /// 其余状态不改数据。
+    pub(crate) fn stop_unstarted(&self) {
+        let mut task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(task.status, TaskStatus::Created | TaskStatus::Pending) {
+            task.status = TaskStatus::Failed;
+            task.error = Some(TaskErrorInfo::stopped());
+            task.retry_ineffective = false;
+        }
+    }
+
+    /// 在一次加锁内对任务状态做只读借访问；锁与引用不逃逸，闭包内读取一致的任务状态。
+    pub(crate) fn with_task<R>(&self, f: impl FnOnce(&Task) -> R) -> R {
+        let task = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        f(&task)
+    }
+}
+
+/// 持有任务句柄的实时只读视图。
 #[derive(Debug, Clone)]
 pub struct TaskView {
-    task: SharedTask,
+    task: TaskHandle,
 }
 
 impl TaskView {
-    pub(crate) fn new(task: SharedTask) -> Self {
+    pub(crate) fn new(task: TaskHandle) -> Self {
         Self { task }
     }
 
     pub fn task_id(&self) -> String {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.task_id.clone()
+        self.task.with_task(|task| task.task_id.clone())
     }
 
     pub fn task_type(&self) -> String {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.task_type.clone()
+        self.task.with_task(|task| task.task_type.clone())
     }
 
     /// 返回任务显示名字；创建时确定，未设置显示名字时取任务类型原文。
     pub fn display_name(&self) -> String {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.display_name.clone()
+        self.task.with_task(|task| task.display_name.clone())
     }
 
     pub fn status(&self) -> TaskStatus {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.status
+        self.task.with_task(|task| task.status)
     }
 
     pub fn progress(&self) -> f64 {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.progress
+        self.task.with_task(|task| task.progress)
     }
 
     pub fn error(&self) -> Option<TaskErrorInfo> {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.error.clone()
+        self.task.with_task(|task| task.error.clone())
+    }
+
+    /// 返回是否重试无效（确定性失败：重试必然同样失败）；未失败、停止与 panic 为 false。
+    pub fn retry_ineffective(&self) -> bool {
+        self.task.with_task(|task| task.retry_ineffective)
     }
 
     pub fn details(&self) -> Option<serde_json::Value> {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.details.clone()
+        self.task.with_task(|task| task.details.clone())
     }
 
     /// 返回创建时确定的任务标签；任务无标签时为空。
     pub fn tags(&self) -> HashMap<String, String> {
-        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
-        task.tags.clone()
+        self.task.with_task(|task| task.tags.clone())
     }
 }
 
@@ -235,6 +309,8 @@ pub struct TaskVo {
     pub(crate) status: TaskStatus,
     pub(crate) progress: f64,
     pub(crate) failure_reason: Option<String>,
+    /// 是否重试无效（确定性失败：重试必然同样失败）；未失败任务为 false。
+    pub(crate) retry_ineffective: bool,
     pub(crate) tags: HashMap<String, String>,
     pub(crate) details: Option<Value>,
 }
@@ -273,7 +349,7 @@ impl StopSignal {
 }
 
 #[cfg(test)]
-mod report_progress {
+mod tests {
     use super::*;
 
     fn task_with_status(status: TaskStatus, progress: f64) -> Task {
@@ -284,43 +360,99 @@ mod report_progress {
             status,
             progress,
             error: None,
+            retry_ineffective: false,
             tags: HashMap::new(),
             details: None,
         }
     }
 
-    #[test]
-    fn writes_progress_when_running() {
-        let mut task = task_with_status(TaskStatus::Running, 0.0);
+    mod report_progress {
+        use super::*;
 
-        task.report_progress(0.4);
+        #[test]
+        fn writes_progress_when_running() {
+            let handle = TaskHandle::new(task_with_status(TaskStatus::Running, 0.0));
 
-        assert_eq!(task.progress, 0.4);
-        assert_eq!(task.status, TaskStatus::Running);
+            handle.report_progress(0.4);
+
+            assert_eq!(handle.with_task(|task| task.progress), 0.4);
+            assert_eq!(handle.with_task(|task| task.status), TaskStatus::Running);
+        }
+
+        #[test]
+        fn clamps_out_of_range_progress() {
+            let handle = TaskHandle::new(task_with_status(TaskStatus::Running, 0.5));
+
+            handle.report_progress(-0.5);
+
+            assert_eq!(handle.with_task(|task| task.progress), 0.0);
+
+            handle.report_progress(1.5);
+
+            assert_eq!(handle.with_task(|task| task.progress), 1.0);
+        }
+
+        #[test]
+        fn ignores_progress_when_not_running() {
+            let created = TaskHandle::new(task_with_status(TaskStatus::Created, 0.2));
+            let failed = TaskHandle::new(task_with_status(TaskStatus::Failed, 0.3));
+
+            created.report_progress(0.4);
+            failed.report_progress(0.8);
+
+            assert_eq!(created.with_task(|task| task.progress), 0.2);
+            assert_eq!(failed.with_task(|task| task.progress), 0.3);
+        }
     }
 
-    #[test]
-    fn clamps_out_of_range_progress() {
-        let mut task = task_with_status(TaskStatus::Running, 0.5);
+    mod report_retry_ineffective {
+        use super::*;
 
-        task.report_progress(-0.5);
+        #[test]
+        fn sets_flag_when_running() {
+            let handle = TaskHandle::new(task_with_status(TaskStatus::Running, 0.0));
 
-        assert_eq!(task.progress, 0.0);
+            handle.report_retry_ineffective();
 
-        task.report_progress(1.5);
+            assert!(handle.with_task(|task| task.retry_ineffective));
+            assert_eq!(handle.with_task(|task| task.status), TaskStatus::Running);
+        }
 
-        assert_eq!(task.progress, 1.0);
-    }
+        #[test]
+        fn ignores_when_not_running() {
+            for status in [
+                TaskStatus::Created,
+                TaskStatus::Pending,
+                TaskStatus::Succeeded,
+                TaskStatus::Failed,
+            ] {
+                let handle = TaskHandle::new(task_with_status(status, 0.0));
 
-    #[test]
-    fn ignores_progress_when_not_running() {
-        let mut created = task_with_status(TaskStatus::Created, 0.2);
-        let mut failed = task_with_status(TaskStatus::Failed, 0.3);
+                handle.report_retry_ineffective();
 
-        created.report_progress(0.4);
-        failed.report_progress(0.8);
+                assert!(!handle.with_task(|task| task.retry_ineffective), "状态 {status:?} 不应置位");
+            }
+        }
 
-        assert_eq!(created.progress, 0.2);
-        assert_eq!(failed.progress, 0.3);
+        #[test]
+        fn repeated_calls_are_idempotent() {
+            let handle = TaskHandle::new(task_with_status(TaskStatus::Running, 0.0));
+
+            handle.report_retry_ineffective();
+            handle.report_retry_ineffective();
+
+            assert!(handle.with_task(|task| task.retry_ineffective));
+        }
+
+        #[test]
+        fn view_reads_same_flag() {
+            let handle = TaskHandle::new(task_with_status(TaskStatus::Running, 0.0));
+            let view = TaskView::new(handle.clone());
+
+            handle.report_retry_ineffective();
+
+            assert!(view.retry_ineffective());
+            assert!(handle.with_task(|task| task.retry_ineffective));
+        }
     }
 }

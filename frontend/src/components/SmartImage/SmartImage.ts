@@ -60,7 +60,7 @@
  */
 import type { ReactNode } from 'react';
 import { detectImageFormat, isAnimatedImage } from '@/lib/animatedImage';
-import { waitForTask } from '@/lib/taskPolling';
+import { waitPageReadyRetry } from '@/lib/pageRetry';
 import { now as timelineNow } from '@/lib/timeline';
 import { Layer } from './layers';
 
@@ -777,10 +777,9 @@ export class SmartImage implements SmartImageHandle {
           return;
         }
         let response = await fetch(this.src, { signal: controller.signal });
-        // 缓存未就绪（202，携带解压任务 id）：等任务成功后重新取图，任务失败由等待抛出
+        // 缓存未就绪（202）：按固定间隔重试同一地址，直到拿到图片或失败
         while (response.status === 202) {
-          const { task_id } = (await response.json()) as { task_id: string };
-          await waitForTask(task_id);
+          await waitPageReadyRetry(controller.signal);
           // 等待期间被释放或注入字节：中止即退出
           if (controller.signal.aborted) return;
           response = await fetch(this.src, { signal: controller.signal });

@@ -14,6 +14,7 @@
  * - 不存在的任务返回 404 与错误信息
  * - JSON 请求体无法解析返回 400
  * - JSON 可解析但状态值无法识别返回 422
+ * - 重试无效筛选字段为非布尔值时返回 422
  * - 用例只读任务接口，不构造私有根或改变全局状态
  */
 import { test, expect, BASE_URL } from '../fixtures';
@@ -70,6 +71,15 @@ test.describe('Task query API', () => {
   test('异常 - 任务列表查询在 JSON 可解析但状态值无法识别时应该返回 422', async ({ request }) => {
     const response = await request.post(`${BASE_URL}/api/tasks/query`, {
       data: { statuses: ['unknown'] },
+    });
+
+    expect(response.status()).toBe(422);
+  });
+
+  /** 覆盖：docs/任务系统.md 的 ListTasks JSON 请求体契约（retry_ineffective 为可选的布尔字段） */
+  test('异常 - 任务列表查询在 retry_ineffective 为非布尔值时应该返回 422', async ({ request }) => {
+    const response = await request.post(`${BASE_URL}/api/tasks/query`, {
+      data: { retry_ineffective: 'true' },
     });
 
     expect(response.status()).toBe(422);

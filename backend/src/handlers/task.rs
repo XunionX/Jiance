@@ -37,6 +37,7 @@ fn to_vo(view: TaskView) -> TaskVo {
         status: view.status(),
         progress: view.progress(),
         failure_reason: view.error().map(|error| error.message),
+        retry_ineffective: view.retry_ineffective(),
         tags: view.tags(),
         details: view.details(),
     }

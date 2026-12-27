@@ -24,8 +24,10 @@
  * - 下载未结束时重复触发下载 / 删除返回 409，列表呈 `downloading` 且任务 `progress` 推进、`details.total_bytes` 等于清单总大小
  * - 失败后删除清除失败呈现，模型回到 `not_ready`
  * - 确定性失败（校验不通过、下载源 4xx、本地文件操作失败）后，该模型的重复触发下载直接返回该失败
- *   （500，`error` 文本为该次失败任务的 `failure_reason`）且不新建任务；该拦截无解除路径，删除模型不解除
- * - 可重试失败（网络请求失败、下载流中断耗尽、下载源 5xx）不标注重试无效，可重新触发下载并新建任务
+ *   （500，`error` 文本为该次失败任务的 `failure_reason`）且不新建任务；该拦截无解除路径，删除模型不解除；
+ *   确定性失败任务 `retry_ineffective` 为 true
+ * - 可重试失败（网络请求失败、下载流中断耗尽、下载源 5xx）不标注重试无效（任务 `retry_ineffective` 为 false），
+ *   可重新触发下载并新建任务
  * - 前置：共享组根由 `ensureSharedRoots` 自愈注册（本文件不触碰卷数据）
  */
 import { createServer } from 'http';
@@ -65,6 +67,7 @@ interface TaskVo {
   readonly status: string;
   readonly progress: number;
   readonly failure_reason: string | null;
+  readonly retry_ineffective: boolean;
   readonly tags: Record<string, string>;
   readonly details: unknown;
 }
@@ -347,6 +350,7 @@ test.describe('Model download (fake manifest)', () => {
       const failed = await waitForNewTask(request, CHECKSUM_MISMATCH_MODEL, before, 'failed');
       const failureReason = failed.failure_reason ?? '';
       expect(failureReason.length).toBeGreaterThan(0);
+      expect(failed.retry_ineffective, '确定性失败任务应标重试无效').toBe(true);
       expect((await modelInfo(request, CHECKSUM_MISMATCH_MODEL)).status).toBe('failed');
       expect(existsSync(filePath)).toBe(false);
       const entries = existsSync(modelDir) ? await readdir(modelDir) : [];
@@ -396,6 +400,7 @@ test.describe('Model download (fake manifest)', () => {
       expect(failed.task_type).toBe(MODEL_DOWNLOAD_TASK_TYPE);
       expect(failed.display_name).toBe('下载模型');
       expect(failed.tags.model_name).toBe(NOT_FOUND_MODEL);
+      expect(failed.retry_ineffective, '确定性失败任务应标重试无效').toBe(true);
       const failureReason = failed.failure_reason ?? '';
       expect(failureReason.length).toBeGreaterThan(0);
       expect(failureReason).toContain('404');
@@ -432,6 +437,7 @@ test.describe('Model download (fake manifest)', () => {
       expect(task.tags.model_name).toBe(SINGLE_FILE_MODEL.name);
       expect(task.progress).toBe(1);
       expect(task.failure_reason).toBeNull();
+      expect(task.retry_ineffective, '成功任务重试无效属性应为否').toBe(false);
       expect(task.details).toEqual({ total_bytes: fakeModelBody.length });
 
       expect((await modelInfo(request, SINGLE_FILE_MODEL.name)).status).toBe('ready');
@@ -553,6 +559,7 @@ test.describe('Model download (fake manifest)', () => {
 
       const failed = await waitForNewTask(request, SINGLE_FILE_MODEL.name, before, 'failed');
       expect(failed.failure_reason ?? '').not.toBe('');
+      expect(failed.retry_ineffective, '可重试失败任务不应标重试无效').toBe(false);
       expect((await modelInfo(request, SINGLE_FILE_MODEL.name)).status).toBe('failed');
 
       const retried = await request.post(

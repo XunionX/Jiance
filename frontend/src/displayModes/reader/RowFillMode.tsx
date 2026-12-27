@@ -73,7 +73,6 @@ import { messageService } from '@/components/Reader/messageService';
 import type { ReaderMessageHandle } from '@/components/Reader/messageService';
 import { getReaderService } from '@/lib/readerService';
 import { pageLabels } from '@/lib/pageLabels';
-import { waitForTask } from '@/lib/taskPolling';
 import { SmartImageView } from '../../components/SmartImage/SmartImageView';
 import type { SmartImageHandle } from '../../components/SmartImage/SmartImage';
 import { findFirst, preloadImage } from '../../components/SmartImage/imageManager';
@@ -196,13 +195,11 @@ interface LayoutPage {
  * - `peek()` 返回下一页（已无页时为 null），不消费
  * - `advance()` 消费下一页
  * - `isEnd()` 表示页流已触界，此后不会再取页
- * - `takeAccepted()` 取走并清空解压任务标识；有值时本次布局作废
  */
 interface RowPageFeed {
   peek(): Promise<LayoutPage | null>;
   advance(): void;
   isEnd(): boolean;
-  takeAccepted(): string | null;
 }
 
 /**
@@ -271,9 +268,8 @@ async function fillRow(
  * 计算一屏布局：从起始页按方向取页，按行高填满给定行数。
  *
  * forward 从 `startPage` 起消费；backward 从 `startPage - 1` 起消费（起始页为 0 时无页可取）。
- * 每行后先取解压任务：有任务即整屏作废并返回任务标识（不返回行）。backward 触界时丢弃已收集
- * 行，改为从第 0 页正向重算（退化，递归深度恒为 1）。backward 正常结束时行内与行集合都反转
- * 恢复正向。返回行集合与解压任务标识（无任务时为 null）。
+ * backward 触界时丢弃已收集行，改为从第 0 页正向重算（退化，递归深度恒为 1）。backward 正常
+ * 结束时行内与行集合都反转恢复正向。返回行集合。
  * 行数与视口合法性由调用方前置判定，本函数不做额外校验。
  */
 async function calculateRows(
@@ -283,17 +279,13 @@ async function calculateRows(
   viewportWidth: number,
   viewportHeight: number,
   rowCount: number,
-): Promise<{ rows: number[][]; accepted: string | null }> {
+): Promise<number[][]> {
   const rowHeight = viewportHeight / rowCount;
   const feed = openFeed(forward ? startPage : startPage > 0 ? startPage - 1 : null, forward);
   const rows: number[][] = [];
 
   for (let i = 0; i < rowCount; i++) {
     const row = await fillRow(feed, viewportWidth, rowHeight);
-    // 解压中：立即放弃本次布局；须先于触界判断
-    const accepted = feed.takeAccepted();
-    if (accepted !== null) return { rows: [], accepted };
-
     if (feed.isEnd()) {
       if (!forward) {
         // 退化：backward 触界 → 丢弃已收集行，从第 0 页正向重算（深度恒为 1）
@@ -312,7 +304,7 @@ async function calculateRows(
     rows.reverse();
   }
 
-  return { rows, accepted: null };
+  return rows;
 }
 
 /**
@@ -324,15 +316,13 @@ async function calculateRows(
  * - `peek` 起始页越过末页（卷总页数大于 0 且起始页大于等于它）即触界：起始页置 null，
  *   不查保管、不发请求；否则先查图片保管：该页已保管且自然尺寸就绪即直接交出；否则取一批页
  *   放进保管并等初始化，再查一次
- * - 一次只请求一批页：按方向区间取页，空块或解压任务即触界（任务标识由 `takeAccepted` 取走）
+ * - 一次只请求一批页：按方向区间取页，空块即触界
  * - 页字节经图片管理器保管，每页等初始化结束才交出自然尺寸
  * - 失败原样上抛（整批失败），不吞错、不重试
  */
 class BatchPageFeed implements RowPageFeed {
   /** 起始页：下一个待消费页；null 表示已触界 */
   private startPage: number | null;
-  /** 解压任务标识：有值即本次布局作废 */
-  private accepted: string | null = null;
 
   private readonly volumeId: number;
   /** 卷总页数：页号大于等于它即不存在（0 表示未知，不做越界判定） */
@@ -390,21 +380,16 @@ class BatchPageFeed implements RowPageFeed {
    * 取一批页放进图片保管并等全部初始化结束，无返回。
    *
    * 入参为本次取页的起始页：forward 取 `[p, p + blockSize - 1]`，backward 取
-   * `[max(0, p - blockSize + 1), p]`。取页返回空块或解压任务时起始页置 null（任务标识由
-   * `takeAccepted` 取走）。页按响应顺序逐页放进保管，再逐页等初始化；不排序、不校验页号。
+   * `[max(0, p - blockSize + 1), p]`。取页返回空块时起始页置 null。页按响应顺序逐页放进
+   * 保管，再逐页等初始化；不排序、不校验页号。202（压缩缓存未就绪）由取页接口按固定间隔
+   * 重复原请求直到拿到页批或失败，本方法收到的一律是页批。
    * 取页异常原样上抛；每次等待后检查中止信号，已中止以 AbortError 结束。
    */
   private async fillBlock(p: number): Promise<void> {
     const start = this.forward ? p : Math.max(0, p - this.blockSize + 1);
     const end = this.forward ? p + this.blockSize - 1 : p;
-    const result = await api.volumes.getPagesBatch(this.volumeId, { start, end }, this.signal);
+    const { pages: entries } = await api.volumes.getPagesBatch(this.volumeId, { start, end }, this.signal);
     if (this.signal.aborted) throw new DOMException('请求已中止', 'AbortError');
-    if ('task_id' in result) {
-      this.accepted = result.task_id;
-      this.startPage = null;
-      return;
-    }
-    const entries = result.pages;
     if (entries.length === 0) {
       this.startPage = null;
       return;
@@ -423,13 +408,6 @@ class BatchPageFeed implements RowPageFeed {
     const p = this.startPage;
     if (p === null) return;
     this.startPage = this.forward ? p + 1 : p === 0 ? null : p - 1;
-  }
-
-  /** 取走并清空解压任务标识。 */
-  takeAccepted(): string | null {
-    const taskId = this.accepted;
-    this.accepted = null;
-    return taskId;
   }
 }
 
@@ -573,10 +551,11 @@ export const RowFillMode = forwardRef<ReaderModeHandle, ReaderModeProps>(
      *  对象已挂载可读；返回值携带新屏事实（页范围 = 本屏首末端，首末屏 = 本屏首末端是否首页 /
      *  末页）。版本锁：响应返回时版本号已被更新的请求递增 → 丢弃旧结果，返回「动作被更新请求
      *  取代」。容器宽高非正或行数非法时跳过请求（本屏不变，就地按本屏范围交出本屏事实）；请求
-     *  异常返回「布局计算失败」且不改动本屏——画面仍是原屏，阅读器据此不写页码。批量取页返回
-     *  解压任务时等任务结束后以同一起始页 / 方向重算（同一消息对象保持进行中）。每次请求的消息
-     *  对象在请求内申请、随本次请求结束（同时并存的多次请求各自成条）；它只被收尾一次——请求
-     *  自身按完成 / 失败收尾，或离开本模式时按放弃收尾，两者互斥（在途登记随收尾移除）。 */
+     *  异常返回「布局计算失败」且不改动本屏——画面仍是原屏，阅读器据此不写页码。批量取页的
+     *  202（未就绪）由取页接口按固定间隔重复同一请求承担，布局消息保持进行中直到拿到页批或
+     *  失败。每次请求的消息对象在请求内申请、随本次请求结束（同时并存的多次请求各自成条）；
+     *  它只被收尾一次——请求自身按完成 / 失败收尾，或离开本模式时按放弃收尾，两者互斥（在途
+     *  登记随收尾移除）。 */
     const fetchLayout = useCallback(async (startPage: number, direction: LayoutDirection): Promise<ScreenIntent> => {
       const { width, height } = getViewportSize();
       if (width <= 0 || height <= 0 || rowCount < 1) {
@@ -600,17 +579,7 @@ export const RowFillMode = forwardRef<ReaderModeHandle, ReaderModeProps>(
         // 页流工厂：卷总页数取本模式 prop，每块页数取设置运行态，signal 取本次请求的中止信号
         const openFeed = (feedStart: number | null, forward: boolean) =>
           new BatchPageFeed(volumeId, totalPages, feedStart, forward, batchSize, controller.signal);
-        let layout: { rows: number[][]; accepted: string | null };
-        do {
-          layout = await calculateRows(openFeed, startPage, direction === 'forward', width, height, rowCount);
-          // 缓存未就绪（解压任务）：等任务成功后以同一起始页 / 方向重算（同一 signal 贯穿等待与
-          // 重算；任务失败由等待抛出，按下方的请求失败处置）
-          if (layout.accepted !== null) {
-            await waitForTask(layout.accepted);
-            // 等待期间已离开本模式：中止即退出（消息由离开处置收尾）
-            if (!activeRef.current || controller.signal.aborted) return { ok: false, reason: 'superseded' };
-          }
-        } while (layout.accepted !== null);
+        const rows = await calculateRows(openFeed, startPage, direction === 'forward', width, height, rowCount);
         // 已离开本模式：结果丢弃（在途请求的收尾由离开处置负责——中断并置失败）
         if (!activeRef.current || controller.signal.aborted) return { ok: false, reason: 'superseded' };
         // 被本实例更新的请求取代：结果丢弃，本次请求的消息按完成收尾
@@ -620,10 +589,10 @@ export const RowFillMode = forwardRef<ReaderModeHandle, ReaderModeProps>(
         }
         // 同步提交：布局结果写入即落地，本方法返回时新屏各页的图片对象已挂载（代次 +1，本屏页
         // 视图整屏重建，旧代次的实例在本次提交中卸载）
-        flushSync(() => setScreen((prev) => ({ rows: layout.rows, generation: prev.generation + 1 })));
+        flushSync(() => setScreen((prev) => ({ rows, generation: prev.generation + 1 })));
         message.end();
         // 新屏事实：页范围 = 本屏首末端（布局各页的真实页号端值），首末屏随之判定
-        const pages = layout.rows.flat();
+        const pages = rows.flat();
         const start = pages[0] ?? startPage;
         const end = pages[pages.length - 1] ?? startPage;
         return {

@@ -161,16 +161,20 @@ export interface Task {
   /** 任务进度，范围 0..1。 */
   progress: number;
   failure_reason: string | null;
+  /** 是否重试无效（确定性失败：重试必然同样失败）；仅失败任务可能为 true。 */
+  retry_ineffective: boolean;
   /** 标签；创建时确定，之后只读。 */
   tags: Record<string, string>;
   details: Record<string, unknown> | null;
 }
 
-/** 任务列表 JSON 查询条件；空状态数组不限制，多个状态取并集。 */
+/** 任务列表 JSON 查询条件；空状态数组不限制，多个状态取并集；未设置重试无效属性不限制。 */
 export interface TaskListQuery {
   task_type?: string;
   statuses?: TaskStatus[];
   tags?: Record<string, string>;
+  /** 重试是否无效筛选；未设置不限制，设置后按任务属性精确匹配。 */
+  retry_ineffective?: boolean;
 }
 
 /** 固定选项接口（`GET /label-types` / `/volume-kinds` / `/scan-modes`）的单个选项。 */
@@ -205,11 +209,6 @@ export interface PageBatchEntry {
 /** 批量取页成功响应：按页号升序的页序列。 */
 export interface PageBatchResponse {
   pages: PageBatchEntry[];
-}
-
-/** 后端受理为后台任务时的响应（202）：携带任务 id，供调用方轮询任务状态。 */
-export interface TaskAccepted {
-  task_id: string;
 }
 
 /** 识别返回的单元文字方向。 */

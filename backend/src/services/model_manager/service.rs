@@ -5,7 +5,7 @@
 //!
 //! 能力：
 //! - 模型列表与状态判定（由该模型的下载任务、待删标记、模型目录文件与删除清除标记共同决定）
-//! - 模型下载触发（创建并启动下载任务，进度经任务记录上报；该模型最近一次下载任务失败且标注重试无效时重复触发直接返回该失败，不新建任务且无解除路径）
+//! - 模型下载触发（创建并启动下载任务，进度经任务记录上报；该模型最近一次下载任务失败且任务属性为重试无效时重复触发直接返回该失败，不新建任务且无解除路径）
 //! - 模型地址（按模型名给出固定子目录）
 //! - 删除模型（存在未结束下载任务时拒绝；删不掉的文件保留，模型进入待删状态；删除成功后清除失败呈现，不解除下载失败拦截）
 //! - 待删模型的删除补偿（后台周期重试，进程重启后首轮即继续）
@@ -68,7 +68,7 @@ impl ModelService {
     /// 触发一次后台下载：创建并启动模型下载任务，立即返回（状态为下载中），实际下载与校验在任务中执行。
     ///
     /// 未知模型 → `Unknown`；该模型存在未结束的下载任务 → `Conflict`；该模型最近一次下载任务为
-    /// `failed` 且其错误标注重试无效 → `Download`（返回该次失败内容，不新建任务、不改任何标记；
+    /// `failed` 且任务属性为重试无效（`retry_ineffective` 为真） → `Download`（返回该次失败内容，不新建任务、不改任何标记；
     /// 该拦截无解除路径，删除模型不解除，进程重启清空任务后恢复）。
     pub fn download(&self, name: &str) -> Result<ModelInfo, ModelError> {
         let spec = self.find(name)?;
@@ -83,6 +83,7 @@ impl ModelService {
             task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
             statuses: Vec::new(),
             tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), model_name.clone())]),
+            retry_ineffective: None,
         };
         let tasks = self.task_service.list_tasks(&task_query);
         if tasks.iter().any(|task| {
@@ -95,9 +96,8 @@ impl ModelService {
         }
         if let Some(message) = tasks
             .last()
-            .filter(|task| task.status() == TaskStatus::Failed)
+            .filter(|task| task.status() == TaskStatus::Failed && task.retry_ineffective())
             .and_then(|task| task.error())
-            .filter(|error| error.retry_ineffective)
             .map(|error| error.message)
         {
             return Err(ModelError::Download(message));
@@ -120,8 +120,8 @@ impl ModelService {
                     tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), model_name.clone())]),
                     details: Some(serde_json::json!({ "total_bytes": total_bytes })),
                 },
-                move |shared, signal| async move {
-                    service.run_download(&task_name, shared, signal).await
+                move |task, signal| async move {
+                    service.run_download(&task_name, task, signal).await
                 },
             )
             .map_err(|err| ModelError::Download(format!("创建模型 {model_name} 的下载任务失败：{err}")))?;
@@ -142,7 +142,7 @@ impl ModelService {
     }
 
     /// 删除模型：删除固定路径文件；删不掉的文件保留，模型进入待删状态，由后台周期重试删除。
-    /// 删除成功后记入失败清除标记（用于状态呈现），不解除已标注重试无效的下载失败拦截。
+    /// 删除成功后记入失败清除标记（用于状态呈现），不解除重试无效的下载失败拦截。
     ///
     /// 未知模型 → `Unknown`；该模型存在未结束的下载任务 → `Conflict`。
     pub async fn delete(&self, name: &str) -> Result<ModelInfo, ModelError> {
@@ -151,6 +151,7 @@ impl ModelService {
             task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
             statuses: vec![TaskStatus::Created, TaskStatus::Pending, TaskStatus::Running],
             tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), spec.name.clone())]),
+            retry_ineffective: None,
         };
         if !self.task_service.list_tasks(&unfinished_query).is_empty() {
             return Err(ModelError::Conflict(format!(
@@ -249,6 +250,7 @@ impl ModelService {
             task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
             statuses: Vec::new(),
             tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), spec.name.clone())]),
+            retry_ineffective: None,
         };
         let tasks = self.task_service.list_tasks(&task_query);
         let dir = self.dir_path_of(spec);

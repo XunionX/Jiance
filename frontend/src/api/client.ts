@@ -13,9 +13,9 @@
  * - 缩略图 URL 生成
  * - 失败卷占位图
  */
+import { waitPageReadyRetry } from '@/lib/pageRetry';
 import type {
   BrowseResponse,
-  TaskAccepted,
   LibraryRoot,
   VolumeInfo,
   VolumeListResponse,
@@ -238,25 +238,28 @@ export const api = {
     /**
      * 批量取页：按闭区间一次取多页原图字节。
      *
-     * 200 返回解析后的页序列；202 返回任务标识（压缩缓存未就绪，任务成功后重试原请求）；
-     * 非 2xx 抛 ApiError，中止信号原样透传、中止时抛 AbortError。
+     * 200 返回解析后的页序列；202（压缩缓存未就绪）按固定间隔重试同一请求直到拿到页批或失败；
+     * 非 2xx 抛 ApiError，中止信号原样透传、中止时抛 AbortError；不设最大重试次数。
      */
     getPagesBatch: async (
       id: number,
       params: { start: number; end: number },
       signal?: AbortSignal,
-    ): Promise<PageBatchResponse | TaskAccepted> => {
-      const response = await fetch(`${BASE_URL}/volumes/${id}/pages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-        signal,
-      });
+    ): Promise<PageBatchResponse> => {
+      const send = () =>
+        fetch(`${BASE_URL}/volumes/${id}/pages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+          signal,
+        });
+      let response = await send();
+      while (response.status === 202) {
+        await waitPageReadyRetry(signal);
+        response = await send();
+      }
       if (!response.ok) {
         await throwApiError(response);
-      }
-      if (response.status === 202) {
-        return (await response.json()) as TaskAccepted;
       }
       const buffer = await response.arrayBuffer();
       return { pages: parsePageBatch(buffer) };
