@@ -1,6 +1,6 @@
 # Jiance（简册）
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](#)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-green.svg)](LICENSE)
 
 本地优先的漫画阅读器（浏览器/服务器架构）：Rust + Axum 后端（SQLite）与 React 前端。
