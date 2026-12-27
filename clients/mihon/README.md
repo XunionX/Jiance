@@ -77,7 +77,7 @@ release 模式下缺少任一变量或 keystore 文件不存在时，脚本打�
 
 ## 发布
 
-Mihon 扩展走独立发布链路：推送 tag `mihon-v<版本>` 触发 `.github/workflows/mihon-release.yml`，构建正式签名 APK 并发布为 GitHub Release。tag 版本必须等于 `JIANCE_MIHON_VERSION`，格式不符或两者不一致时 workflow 失败、不发布。主程序 `v*` 发布不包含 APK。
+Mihon 扩展走独立发布链路：推送 tag `mihon-v<版本>` 触发 `.github/workflows/mihon-release.yml`，构建正式签名 APK 并发布为 GitHub Release。tag 版本必须等于 `JIANCE_MIHON_VERSION`，格式不符或两者不一致时 workflow 失败、不发布。主程序 `v*` 发布不包含 APK。Release 标题与 tag 名一致，正文不自动生成，发版后在 GitHub Release 页面补充填写。
 
 发布凭据由 GitHub Secrets 提供：
 

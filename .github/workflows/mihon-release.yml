@@ -22,8 +22,6 @@ jobs:
     name: 构建 Mihon 扩展 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      previous_tag: ${{ steps.previous-tag.outputs.previous_tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,24 +42,6 @@ jobs:
             exit 1
           fi
           echo "tag 版本校验通过：$tag_version"
-
-      - name: 计算上一个 Mihon tag
-        id: previous-tag
-        run: |
-          previous="$(
-            git ls-remote --tags --refs origin 'refs/tags/mihon-v*' \
-              | awk '{print $2}' \
-              | sed 's#^refs/tags/##' \
-              | grep -vxF "$GITHUB_REF_NAME" \
-              | sed 's#^mihon-v##' \
-              | sort -V \
-              | tail -n 1
-          )" || previous=""
-          if [ -n "$previous" ]; then
-            echo "previous_tag=mihon-v$previous" >> "$GITHUB_OUTPUT"
-          else
-            echo "previous_tag=" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: 拉取 Mihon 构建镜像
         run: docker pull docker.io/beevelop/android:v2026.03.1
@@ -120,20 +100,12 @@ jobs:
           # 本 job 不 checkout 源码，没有 .git；不给 gh 指定仓库会报
           # "failed to run git: fatal: not a git repository"。
           GH_REPO: ${{ github.repository }}
-          PREVIOUS_TAG: ${{ needs.build.outputs.previous_tag }}
         run: |
-          version="${GITHUB_REF_NAME#mihon-v}"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" release/mihon/*.apk --clobber
-          elif [ -n "$PREVIOUS_TAG" ]; then
-            gh release create "$GITHUB_REF_NAME" release/mihon/*.apk \
-              --title "Mihon 扩展 $version" \
-              --latest=false \
-              --generate-notes \
-              --notes-start-tag "$PREVIOUS_TAG"
           else
             gh release create "$GITHUB_REF_NAME" release/mihon/*.apk \
-              --title "Mihon 扩展 $version" \
+              --title "$GITHUB_REF_NAME" \
               --latest=false \
-              --notes "Mihon 扩展 $version 正式发布。"
+              --notes ""
           fi
