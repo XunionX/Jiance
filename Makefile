@@ -316,7 +316,7 @@ agent-commit:
 
 # agent-ws-merge: 两阶段（按 PR 状态自动判别）；本命令在主工作区执行（CWD = 主工作区根，保留 NAME/MSG_FILE 参数，不依赖 agent-envcheck）。
 #   前置校验: NAME/ws 存在、分支 task/<NAME> 存在、gh 可用且已登录、git fetch origin main，
-#   再查询已有 PR 状态（gh pr view task/<NAME>）：
+#   再查询已有 PR 状态（gh pr list --head task/<NAME> --state all：GitHub 合并后虽自动删除远端分支，但 PR 记录仍保留 head 分支名与状态）：
 #     MERGED → 清理阶段；OPEN / NONE → 建 PR 阶段；CLOSED → 报错（请决定重新处理或执行 /ws-clean）；其他 → 报错。
 #   清理阶段（PR 已合并；不需要 MSG_FILE，传入也不校验）:
 #     主工作区非 main 时要求工作区干净并切回 main；校验无 MERGE_HEAD；git merge --ff-only origin/main 同步本地 main；
@@ -366,9 +366,21 @@ agent-ws-merge:
 	fi; \
 	PR_STATE="NONE"; \
 	PR_URL=""; \
-	if PR_INFO=$$(gh pr view "task/$(NAME)" --json state,url --jq "\(.state)|\(.url)" 2>/dev/null); then \
-		PR_STATE="$${PR_INFO%%|*}"; \
-		PR_URL="$${PR_INFO#*|}"; \
+	if ! PR_INFO=$$(gh pr list --head "task/$(NAME)" --state all --limit 1 --json state,mergedAt,url --jq ".[0] | select(. != null) | \"\(.state)|\\(.mergedAt != null)|\\(.url)\""); then \
+		echo "错误: 查询 PR 状态失败（task/$(NAME)）" >&2; \
+		exit 1; \
+	fi; \
+	if [ -n "$$PR_INFO" ]; then \
+		PR_API_STATE=$$(printf "%s" "$$PR_INFO" | cut -d"|" -f1); \
+		PR_MERGED=$$(printf "%s" "$$PR_INFO" | cut -d"|" -f2); \
+		PR_URL=$$(printf "%s" "$$PR_INFO" | cut -d"|" -f3); \
+		if [ "$$PR_MERGED" = "true" ]; then \
+			PR_STATE="MERGED"; \
+		elif [ "$$PR_API_STATE" = "open" ]; then \
+			PR_STATE="OPEN"; \
+		else \
+			PR_STATE="CLOSED"; \
+		fi; \
 	fi; \
 	if [ "$$PR_STATE" = "MERGED" ]; then \
 		CURRENT_BRANCH=$$(git symbolic-ref -q --short HEAD); \
