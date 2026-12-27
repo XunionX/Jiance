@@ -314,25 +314,34 @@ agent-commit:
 	rm -f "$(MSG_ABS)" && \
 	echo "已提交: $$(git log -1 --format="%h %s")"'
 
-# agent-ws-merge: 将 task/<NAME> 分支合并回主干（ws 内先 merge main → ws 内 squash 成单提交 → ff-only 回主干）。
-#   本命令在主工作区执行（CWD = 主工作区根，保留 NAME/MSG_FILE 参数，不依赖 agent-envcheck）。
-#   MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后传给 ws 内 git（修复相对路径在 ws 内解析错位）。
-#   前置校验: NAME/ws 存在、分支 task/<NAME> 存在、MSG_ABS 为非空信息文件。
+# agent-ws-merge: 两阶段（按 PR 状态自动判别）；本命令在主工作区执行（CWD = 主工作区根，保留 NAME/MSG_FILE 参数，不依赖 agent-envcheck）。
+#   前置校验: NAME/ws 存在、分支 task/<NAME> 存在、gh 可用且已登录、git fetch origin main，
+#   再查询已有 PR 状态（gh pr view task/<NAME>）：
+#     MERGED → 清理阶段；OPEN / NONE → 建 PR 阶段；CLOSED → 报错（请决定重新处理或执行 /ws-clean）；其他 → 报错。
+#   清理阶段（PR 已合并；不需要 MSG_FILE，传入也不校验）:
+#     主工作区非 main 时要求工作区干净并切回 main；校验无 MERGE_HEAD；git merge --ff-only origin/main 同步本地 main；
+#     远端分支存在则 git push origin --delete，不存在（退出码 2，GitHub 合并后已自动删除）则跳过；
+#     git worktree remove --force 移除 ws；git branch -d/-D 删除本地分支；
+#     MSG_FILE 非空且文件存在时顺带删除该临时文件；输出清理摘要，exit 0。
+#   建 PR 阶段（OPEN / NONE；校验 MSG_FILE 非空、存在、非空）:
+#     MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后传给 ws 内 git（修复相对路径在 ws 内解析错位）。
 #   分支A（ws 内合并主干进行中，ws 内存在 MERGE_HEAD，且已无未解决冲突）:
 #     校验 git -C ws ls-files -u；仍有未解决冲突 → 报错列出冲突文件并 exit 1（状态保留）；
 #     已解决 → git -C ws commit -m "merge: main" 完成 ws 内合并提交
 #     （正常流程中该合并提交由 /ws-ckpt 在 MERGE_HEAD 下自然创建，本分支为配方兜底），随后落入 squash 步骤。
 #   分支B（新合并，ws 内无 MERGE_HEAD）:
-#     校验有可合并提交、ws 工作区干净后，先在 ws 内 git -C ws merge main -m "merge: main"
-#     将主干合并进 task 分支；成功 → 落入 squash 步骤；
+#     校验有可合并提交（origin/main..task/$(NAME)）、ws 工作区干净后，先在 ws 内 git -C ws merge origin/main -m "merge: main"
+#     将远端主干合并进 task 分支；成功 → 落入 squash 步骤；
 #     冲突 → ws 内 MERGE_HEAD 状态自然保留，报错列出冲突文件，exit 1（不清理，ws/分支保留）。
-#     「有新提交」判定基于主仓库视角 git rev-list --count main..task/$(NAME)（原 HEAD.. 恒为 0 是错的）。
 #   squash 步骤（两分支共用，顺序落入）:
-#     git -C ws reset --soft main（task 分支 HEAD 移到主干 HEAD，index 保留当前完整内容）
-#     + git -C ws commit -F "$(MSG_ABS)"（squash 成单提交，父 = main = 主干 HEAD；内容 = 任务相对主干全部改动，含已解决冲突结果）。
-#   回主干: git merge --ff-only task/$(NAME)（主仓库执行；task 父节点 = 主干 HEAD，必然快进成功，主干恰好 1 个新提交）。
-#  清理: git worktree remove --force + git branch -d task/$(NAME)；失败降级 -D（改动已全部进入主干，强制删除安全）。
-MSG_ABS := $(abspath $(MSG_FILE))
+#     git -C ws reset --soft origin/main（task 分支 HEAD 移到远端主干 HEAD，index 保留当前完整内容）
+#     + git -C ws commit -F "$(MSG_ABS)"（squash 成单提交，父 = origin/main；内容 = 任务相对主干全部改动，含已解决冲突结果）。
+#   推送: git -C ws push --force-with-lease -u origin task/$(NAME)（失败报错退出）。
+#   PR: OPEN → 不重复创建，输出已有 PR URL；NONE → 以 MSG 首行为标题、其余行为正文（--body-file 临时文件）
+#       执行 gh pr create --base main --head task/$(NAME)。
+#   成功: PR 创建/更新后删除 MSG 临时文件（失败保留现场），输出 PR URL 并提示到 GitHub 用 Squash and merge 合并、
+#         合并完成后在 /ws-merge 确认以继续清理。
+#   建 PR 阶段不更新本地 main、不移除 worktree、不删除分支。
 agent-ws-merge:
 	@bash -c '\
 	if [ -z "$(NAME)" ] || [ ! -d "$(AGENT_WS_DIR)/$(NAME)" ]; then \
@@ -341,6 +350,84 @@ agent-ws-merge:
 	fi; \
 	if ! git rev-parse --verify -q "task/$(NAME)" >/dev/null 2>&1; then \
 		echo "错误: 分支 task/$(NAME) 不存在" >&2; \
+		exit 1; \
+	fi; \
+	if ! command -v gh >/dev/null 2>&1; then \
+		echo "错误: 未找到 gh CLI，请安装 GitHub CLI（gh）后重试" >&2; \
+		exit 1; \
+	fi; \
+	if ! gh auth status >/dev/null 2>&1; then \
+		echo "错误: gh 未登录，请先执行 gh auth login" >&2; \
+		exit 1; \
+	fi; \
+	if ! git fetch origin main; then \
+		echo "错误: git fetch origin main 失败" >&2; \
+		exit 1; \
+	fi; \
+	PR_STATE="NONE"; \
+	PR_URL=""; \
+	if PR_INFO=$$(gh pr view "task/$(NAME)" --json state,url --jq "\(.state)|\(.url)" 2>/dev/null); then \
+		PR_STATE="$${PR_INFO%%|*}"; \
+		PR_URL="$${PR_INFO#*|}"; \
+	fi; \
+	if [ "$$PR_STATE" = "MERGED" ]; then \
+		CURRENT_BRANCH=$$(git symbolic-ref -q --short HEAD); \
+		if [ "$$CURRENT_BRANCH" != "main" ]; then \
+			if [ -n "$$(git status --porcelain)" ]; then \
+				echo "错误: 主工作区有未提交改动，无法切回 main（当前分支: $${CURRENT_BRANCH:-detached}）" >&2; \
+				exit 1; \
+			fi; \
+			if ! git checkout main; then \
+				echo "错误: 主工作区切回 main 失败（当前分支: $${CURRENT_BRANCH:-detached}）" >&2; \
+				exit 1; \
+			fi; \
+			echo "主工作区已切回 main"; \
+		fi; \
+		if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then \
+			echo "错误: 主工作区存在进行中的合并（MERGE_HEAD），请先处理后再执行清理" >&2; \
+			exit 1; \
+		fi; \
+		if ! git merge --ff-only origin/main; then \
+			echo "错误: 本地 main 无法快进到 origin/main（可能存在本地未推送提交或工作区改动）" >&2; \
+			exit 1; \
+		fi; \
+		LS_REMOTE_RC=0; \
+		git ls-remote --exit-code --heads origin "task/$(NAME)" >/dev/null 2>&1 || LS_REMOTE_RC=$$?; \
+		if [ "$$LS_REMOTE_RC" -eq 0 ]; then \
+			if ! git push origin --delete "task/$(NAME)"; then \
+				echo "错误: 删除远端分支 task/$(NAME) 失败" >&2; \
+				exit 1; \
+			fi; \
+			REMOTE_BRANCH_MSG="远端分支 task/$(NAME) 已删除"; \
+		elif [ "$$LS_REMOTE_RC" -eq 2 ]; then \
+			REMOTE_BRANCH_MSG="远端分支 task/$(NAME) 不存在（GitHub 合并后已自动删除），已跳过删除"; \
+		else \
+			echo "错误: 查询远端分支 task/$(NAME) 失败（git ls-remote 退出码 $$LS_REMOTE_RC）" >&2; \
+			exit 1; \
+		fi; \
+		if ! git worktree remove --force $(AGENT_WS_DIR)/$(NAME); then \
+			echo "错误: 移除 worktree $(AGENT_WS_DIR)/$(NAME) 失败" >&2; \
+			exit 1; \
+		fi; \
+		if ! { git branch -d "task/$(NAME)" 2>/dev/null || git branch -D "task/$(NAME)"; }; then \
+			echo "错误: 删除本地分支 task/$(NAME) 失败" >&2; \
+			exit 1; \
+		fi; \
+		if [ -n "$(MSG_FILE)" ] && [ -f "$(MSG_ABS)" ]; then \
+			rm -f "$(MSG_ABS)"; \
+		fi; \
+		echo "清理完成:"; \
+		echo "  本地 main 已同步到 origin/main（当前提交: $$(git log -1 --format="%h %s")）"; \
+		echo "  $$REMOTE_BRANCH_MSG"; \
+		echo "  worktree $(AGENT_WS_DIR)/$(NAME) 已移除，本地分支 task/$(NAME) 已删除"; \
+		exit 0; \
+	fi; \
+	if [ "$$PR_STATE" != "OPEN" ] && [ "$$PR_STATE" != "NONE" ]; then \
+		if [ "$$PR_STATE" = "CLOSED" ]; then \
+			echo "错误: 该任务 PR 已关闭但未合并（$$PR_URL），请决定重新处理或执行 /ws-clean" >&2; \
+		else \
+			echo "错误: 未知 PR 状态: $$PR_STATE（$$PR_URL）" >&2; \
+		fi; \
 		exit 1; \
 	fi; \
 	if [ -z "$(MSG_FILE)" ]; then \
@@ -368,7 +455,7 @@ agent-ws-merge:
 		fi; \
 		echo "ws 内合并主干 main 完成（冲突已解决，单独 commit）"; \
 	else \
-		if [ "$$(git rev-list --count main..task/$(NAME))" -eq 0 ]; then \
+		if [ "$$(git rev-list --count origin/main..task/$(NAME))" -eq 0 ]; then \
 			echo "错误: workspace $(NAME) 没有新提交可合并（请先在 ws 内执行 make agent-commit MSG_FILE=<信息文件路径>）" >&2; \
 			exit 1; \
 		fi; \
@@ -376,30 +463,47 @@ agent-ws-merge:
 			echo "错误: ws 内有未提交改动，请先 make agent-commit 或处理后再合并" >&2; \
 			exit 1; \
 		fi; \
-		if ! git -C $(AGENT_WS_DIR)/$(NAME) merge main -m "merge: main"; then \
-			echo "错误: ws 内合并主干 main 发生冲突（ws 内已保留 MERGE_HEAD 合并状态，worktree/分支保留），冲突文件:" >&2; \
+		if ! git -C $(AGENT_WS_DIR)/$(NAME) merge origin/main -m "merge: main"; then \
+			echo "错误: ws 内合并远端主干 origin/main 发生冲突（ws 内已保留 MERGE_HEAD 合并状态，worktree/分支保留），冲突文件:" >&2; \
 			git -C $(AGENT_WS_DIR)/$(NAME) status --porcelain | grep -E "^(UU|AA|DD|AU|UA|DU|UD)" | sed "s/^/  /" >&2; \
 			echo "请先在 ws 内解决冲突（executor 编辑冲突文件后正常 make agent-commit 完成合并提交），再重新执行 make agent-ws-merge NAME=$(NAME) MSG_FILE=<信息文件路径>" >&2; \
 			exit 1; \
 		fi; \
-		echo "ws 内合并主干 main 成功"; \
+		echo "ws 内合并远端主干 origin/main 成功"; \
 	fi; \
-	if ! git -C $(AGENT_WS_DIR)/$(NAME) reset --soft main; then \
-		echo "错误: ws 内 reset --soft main 失败（worktree 可能已处于中间态，请排查后重试）" >&2; \
+	if ! git -C $(AGENT_WS_DIR)/$(NAME) reset --soft origin/main; then \
+		echo "错误: ws 内 reset --soft origin/main 失败（worktree 可能已处于中间态，请排查后重试）" >&2; \
 		exit 1; \
 	fi; \
-	if ! { git -C $(AGENT_WS_DIR)/$(NAME) commit -F "$(MSG_ABS)" && rm -f "$(MSG_ABS)"; }; then \
-		echo "错误: ws 内 squash 提交失败" >&2; \
+	if ! git -C $(AGENT_WS_DIR)/$(NAME) commit -F "$(MSG_ABS)"; then \
+		echo "错误: ws 内 squash 提交失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 		exit 1; \
 	fi; \
-	if ! git merge --ff-only task/$(NAME); then \
-		echo "错误: 回主干 ff-only 合并失败（task 父节点应为主干 HEAD，理论必然成功，请排查）" >&2; \
+	if ! git -C $(AGENT_WS_DIR)/$(NAME) push --force-with-lease -u origin task/$(NAME); then \
+		echo "错误: 推送远端任务分支 task/$(NAME) 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 		exit 1; \
 	fi; \
-	echo "merge 完成: $$(git log -1 --format="%h %s")"; \
-	git worktree remove --force $(AGENT_WS_DIR)/$(NAME) || exit 1; \
-	git branch -d task/$(NAME) 2>/dev/null || git branch -D task/$(NAME) || exit 1; \
-	echo "清理完成: worktree $(AGENT_WS_DIR)/$(NAME) 已移除，分支 task/$(NAME) 已删除"'
+	if [ "$$PR_STATE" = "OPEN" ]; then \
+		rm -f "$(MSG_ABS)"; \
+		echo "PR 已更新（squash 提交已推送到 task/$(NAME)）: $$PR_URL"; \
+	else \
+		PR_TITLE=$$(head -n 1 "$(MSG_ABS)" | sed "s/\r$$//"); \
+		PR_BODY_FILE="/tmp/opencode/pr-body-$(NAME)-$$$$.txt"; \
+		if ! tail -n +2 "$(MSG_ABS)" > "$$PR_BODY_FILE"; then \
+			echo "错误: 写入 PR 正文临时文件失败: $$PR_BODY_FILE（MSG 已保留: $(MSG_ABS)）" >&2; \
+			exit 1; \
+		fi; \
+		if ! PR_OUT=$$(gh pr create --base main --head "task/$(NAME)" --title "$$PR_TITLE" --body-file "$$PR_BODY_FILE"); then \
+			echo "错误: 创建 PR 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
+			rm -f "$$PR_BODY_FILE"; \
+			exit 1; \
+		fi; \
+		rm -f "$$PR_BODY_FILE"; \
+		PR_URL="$$PR_OUT"; \
+		rm -f "$(MSG_ABS)"; \
+		echo "PR 已创建（squash 提交已推送到 task/$(NAME)）: $$PR_URL"; \
+	fi; \
+	echo "请到 GitHub 用 Squash and merge 合并；合并完成后在 /ws-merge 确认以继续清理"'
 
 agent-ws-clean:
 	@bash -c '\
