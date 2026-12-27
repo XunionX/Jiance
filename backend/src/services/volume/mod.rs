@@ -69,12 +69,17 @@ use self::settings::VolumeSettings;
 use sqlx::SqlitePool;
 
 use crate::services::compression_cache::CompressionCacheService;
+use crate::services::task::TaskService;
 
 /// 构造卷服务并完成本模块内部组装。
 ///
 /// 跨模块装配（设置登记、事件处理方注册、后台任务启动）由启动装配编排。
-pub fn init(pool: SqlitePool, compression_cache: CompressionCacheService) -> VolumeService {
+pub fn init(
+    pool: SqlitePool,
+    compression_cache: CompressionCacheService,
+    task_service: TaskService,
+) -> VolumeService {
     let settings = VolumeSettings::default();
     let page_cache = PageCache::new(settings.page_cache_max_entries, settings.page_cache_max_bytes);
-    VolumeService::new(pool, compression_cache, settings, page_cache)
+    VolumeService::new(pool, compression_cache, settings, page_cache, task_service)
 }

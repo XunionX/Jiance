@@ -4,11 +4,11 @@
  */
 
 /**
- * 模型管理区块（设置页自定义区块）：模型清单渲染、下载触发与进度轮询、删除确认。
+ * 模型管理区块（设置页自定义区块）：模型清单渲染、下载触发与状态轮询、删除确认。
  *
  * 能力：
  * - 模型清单渲染（名称 / 用途 / 大小 / 状态）
- * - 下载触发与下载进度轮询
+ * - 下载触发与下载状态轮询
  * - 删除确认
  *
  * 契约：
@@ -23,7 +23,7 @@ import { formatBytes } from '@/lib/format';
 import type { ModelInfo, ModelPurpose } from '@/api/types';
 import styles from './ModelManagerSection.module.css';
 
-/** 下载中轮询间隔（毫秒）。 */
+/** 下载状态轮询间隔（毫秒）。 */
 const POLL_INTERVAL_MS = 800;
 
 const PURPOSE_LABELS: Record<ModelPurpose, string> = {
@@ -32,15 +32,13 @@ const PURPOSE_LABELS: Record<ModelPurpose, string> = {
   translation: '翻译',
 };
 
-/** 状态文案：就绪带大小、下载中带百分比（总长已知时）。 */
+/** 状态文案：就绪带大小，其余为状态名。 */
 function statusText(model: ModelInfo): string {
   switch (model.status) {
     case 'ready':
       return model.size_bytes !== null ? `已就绪 · ${formatBytes(model.size_bytes)}` : '已就绪';
     case 'downloading':
-      return model.total_bytes && model.total_bytes > 0
-        ? `下载中 ${Math.floor((model.downloaded_bytes / model.total_bytes) * 100)}%`
-        : '下载中';
+      return '下载中';
     case 'failed':
       return '下载失败';
     default:
@@ -65,7 +63,7 @@ export function ModelManagerSection() {
     return () => ac.abort();
   }, [fetchModels]);
 
-  // 下载中轮询：存在下载中的模型时按间隔刷新，全部结束或卸载即停
+  // 下载状态轮询：存在下载中的模型时按间隔刷新，全部结束或卸载即停
   const downloading = models.some((m) => m.status === 'downloading');
   useEffect(() => {
     if (!downloading) return;

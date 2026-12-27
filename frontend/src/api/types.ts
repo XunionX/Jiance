@@ -239,7 +239,7 @@ export interface TranslatedUnit {
 /** 自动翻译模型用途。 */
 export type ModelPurpose = 'detection' | 'recognition' | 'translation';
 
-/** 自动翻译模型状态：未就绪 / 下载中（含进度）/ 已就绪 / 下载失败。 */
+/** 自动翻译模型状态：未就绪 / 下载中 / 已就绪 / 下载失败。 */
 export type ModelStatus = 'not_ready' | 'downloading' | 'ready' | 'failed';
 
 /** 自动翻译模型（`GET /api/models` 单项）。 */
@@ -252,10 +252,6 @@ export interface ModelInfo {
   status: ModelStatus;
   /** 已就绪时的文件字节数；未就绪为 null */
   size_bytes: number | null;
-  /** 下载中已下载字节数；非下载中为 0 */
-  downloaded_bytes: number;
-  /** 下载中总字节数（来源未提供总长时为 null） */
-  total_bytes: number | null;
 }
 
 function isValidOptionValue(

@@ -1058,12 +1058,12 @@ async function waitForFile(path: string, timeoutMs = 60_000): Promise<void> {
   }
 }
 
-/** 启动批量缩略图任务；上一批仍在执行（409）时等待重试。 */
-async function startThumbnailBatch(request: APIRequestContext): Promise<void> {
+/** 启动批量缩略图任务；上一批仍在执行（409）时等待重试。返回 202 响应体。 */
+async function startThumbnailBatch(request: APIRequestContext): Promise<{ message: string }> {
   const deadline = Date.now() + 60_000;
   for (;;) {
     const res = await request.post(`${BASE_URL}/api/volumes/thumbnails/generate`);
-    if (res.status() === 202) return;
+    if (res.status() === 202) return (await res.json()) as { message: string };
     if (res.status() !== 409 || Date.now() > deadline) {
       throw new Error(`批量缩略图任务启动失败：HTTP ${res.status()}`);
     }
@@ -1248,6 +1248,154 @@ test.describe('Volume Thumbnail Cache & Params', () => {
         'volume.thumbnail_max_edge': original['volume.thumbnail_max_edge']!,
         'volume.thumbnail_jpeg_quality': original['volume.thumbnail_jpeg_quality']!,
       });
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 卷服务行为：批量缩略图任务（任务系统承载）
+// ---------------------------------------------------------------------------
+
+interface ThumbnailTaskJson {
+  task_id: string;
+  task_type: string;
+  status: string;
+  progress: number;
+  failure_reason: string | null;
+  tags: Record<string, string>;
+  details?: unknown;
+}
+
+/** 查询任务列表（`/api/tasks/query`）。 */
+async function queryThumbnailTasks(
+  request: APIRequestContext,
+  query: Record<string, unknown>,
+): Promise<ThumbnailTaskJson[]> {
+  const res = await request.post(`${BASE_URL}/api/tasks/query`, { data: query });
+  expect(res.ok(), '任务列表查询应成功').toBeTruthy();
+  return (await res.json()) as ThumbnailTaskJson[];
+}
+
+/** 查询全部 `thumbnail_generation` 任务。 */
+function listThumbnailTasks(request: APIRequestContext): Promise<ThumbnailTaskJson[]> {
+  return queryThumbnailTasks(request, { task_type: 'thumbnail_generation' });
+}
+
+/** 单任务查询（`/api/tasks/:task_id`）。 */
+async function getThumbnailTask(
+  request: APIRequestContext,
+  taskId: string,
+): Promise<ThumbnailTaskJson> {
+  const res = await request.get(`${BASE_URL}/api/tasks/${taskId}`);
+  expect(res.ok(), `任务 ${taskId} 查询应成功`).toBeTruthy();
+  return (await res.json()) as ThumbnailTaskJson;
+}
+
+/** 轮询直到任务进入终态并返回最终视图。 */
+async function waitThumbnailTask(
+  request: APIRequestContext,
+  taskId: string,
+): Promise<ThumbnailTaskJson> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const task = await getThumbnailTask(request, taskId);
+    if (task.status === 'succeeded' || task.status === 'failed') return task;
+    if (Date.now() > deadline) throw new Error(`等待任务 ${taskId} 结束超时`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+test.describe('Batch Thumbnail Task', () => {
+  test.afterAll(async ({ request }) => {
+    await cleanupAllPrivateRoots(request);
+    await assertNoStrayRoots(request);
+  });
+
+  /**
+   * 正常 - 批量缩略图任务 启动后应该记录 thumbnail_generation 任务并在完成后为 succeeded 且进度为 1
+   * 场景：私有根内单页卷；触发 POST /api/volumes/thumbnails/generate 后按 task_type 查询任务
+   *       列表，定位本次新建任务并等待结束
+   * 预期：POST 返回 202 与既定消息；新建任务 task_type=thumbnail_generation、无标签，details
+   *       为触发时的参数快照 { max_edge, jpeg_quality }；
+   *       最终 status=succeeded、progress=1、failure_reason=null；私有卷缩略图文件落盘
+   * 覆盖：docs/卷管理.md「批量预热为后台任务」——任务类型 thumbnail_generation、无标签、
+   *       details 为任务开始时的参数快照、创建后显式启动、进度按已完成卷数 / 待处理总数、
+   *       任务成功收尾
+   */
+  test('正常 - 批量缩略图任务 启动后应该记录 thumbnail_generation 任务并在完成后为 succeeded 且进度为 1', async ({ request }) => {
+    const settings = await readSettings(request);
+    const priv = await createPrivateRoot(request, 'priv-volumes__thumb-task-record');
+    try {
+      priv.addFolderVolume('v');
+      expect(await priv.sync()).toBe(1);
+      const vol = await priv.resolveVolume('v');
+
+      const beforeIds = new Set((await listThumbnailTasks(request)).map((t) => t.task_id));
+      const accepted = await startThumbnailBatch(request);
+      expect(accepted).toEqual({ message: '缩略图生成任务已启动' });
+
+      const created = (await listThumbnailTasks(request)).filter((t) => !beforeIds.has(t.task_id));
+      expect(created.length, '触发后应新建一个 thumbnail_generation 任务').toBe(1);
+      const task = created[0]!;
+      expect(task.task_type).toBe('thumbnail_generation');
+      expect(task.tags, '批量缩略图任务无标签').toEqual({});
+      expect(task.details, '批量缩略图任务 details 为触发时的参数快照').toEqual({
+        max_edge: Number(settings['volume.thumbnail_max_edge']),
+        jpeg_quality: Number(settings['volume.thumbnail_jpeg_quality']),
+      });
+
+      const finalTask = await waitThumbnailTask(request, task.task_id);
+      expect(finalTask.status, '批量缩略图任务应成功结束').toBe('succeeded');
+      expect(finalTask.progress, '任务结束后进度为 1').toBe(1);
+      expect(finalTask.failure_reason, '成功任务无失败原因').toBeNull();
+
+      expect(fs.existsSync(thumbFileOf(vol.id)), '私有卷缩略图应落盘').toBe(true);
+    } finally {
+      await cleanupPrivateRoot(request, priv);
+    }
+  });
+
+  /**
+   * 异常 - 批量缩略图任务 未结束时重复触发应该返回 409 且不新建第二个任务
+   * 场景：私有根造 8 个单页高熵大图卷（解码 / 缩放 / 编码成本可感知，形成未结束窗口）；
+   *       首个触发 202 后立即再次 POST /api/volumes/thumbnails/generate
+   * 预期：第二次返回 409 与「缩略图生成任务已在执行中」；首个任务成功结束后，本次新建的
+   *       thumbnail_generation 任务仍只有 1 个（未创建第二个任务）
+   * 覆盖：docs/卷管理.md「批量预热为后台任务」——按类型查未结束任务、已有未结束任务时拒绝重复
+   *       启动（409）、同一时刻至多一个未结束批量任务
+   */
+  test('异常 - 批量缩略图任务 未结束时重复触发应该返回 409 且不新建第二个任务', async ({ request }) => {
+    const priv = await createPrivateRoot(request, 'priv-volumes__thumb-task-conflict');
+    try {
+      for (let i = 0; i < 8; i++) {
+        priv.addZipVolume(`noise${i}`, {
+          entries: [
+            { name: `${priv.name}__noise${i}.png`, data: buildNoisePng(2000, 2000, i + 1) },
+          ],
+        });
+      }
+      expect(await priv.sync()).toBe(8);
+
+      const beforeIds = new Set((await listThumbnailTasks(request)).map((t) => t.task_id));
+      await startThumbnailBatch(request);
+
+      const conflict = await request.post(`${BASE_URL}/api/volumes/thumbnails/generate`);
+      expect(conflict.status(), '未结束任务存在时重复触发应返回 409').toBe(409);
+      expect(await conflict.json()).toEqual({ error: '缩略图生成任务已在执行中' });
+
+      const created = (await listThumbnailTasks(request)).filter((t) => !beforeIds.has(t.task_id));
+      expect(created.length, '重复触发不应新建第二个任务').toBe(1);
+      const finalTask = await waitThumbnailTask(request, created[0]!.task_id);
+      expect(finalTask.status).toBe('succeeded');
+
+      const afterIds = (await listThumbnailTasks(request))
+        .map((t) => t.task_id)
+        .filter((id) => !beforeIds.has(id));
+      expect(afterIds, '任务结束后新建任务仍只有首个触发创建的一个').toEqual([
+        created[0]!.task_id,
+      ]);
+    } finally {
       await cleanupPrivateRoot(request, priv);
     }
   });

@@ -12,8 +12,8 @@ pub async fn list(State(state): State<AppState>) -> Json<Vec<ModelInfo>> {
     Json(state.models.list())
 }
 
-/// 触发后台下载：立即返回（状态置为下载中），实际下载与校验在后台进行，进度经列表查询上报。
-/// 未知模型 → 404；该模型已在下载中 → 409。
+/// 触发后台下载：立即返回（状态置为下载中），实际下载与校验在后台进行。
+/// 未知模型 → 404；该模型已在下载中 → 409；该模型最近一次下载失败且标注重试无效 → 500（返回该失败文本，不新建任务）。
 pub async fn download(
     State(state): State<AppState>,
     Path(name): Path<String>,

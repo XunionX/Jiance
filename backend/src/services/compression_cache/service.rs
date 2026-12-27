@@ -328,14 +328,11 @@ impl CompressionCacheService {
             let volume_id = volume.id;
             let open_path = source.clone();
             let (handle, size) = tokio::task::spawn_blocking(move || {
-                let handle = export::open(kind, open_path).map_err(|err| TaskErrorInfo {
-                    kind: TaskErrorKind::FileRead,
-                    message: format!("打开卷 {volume_id} 的导出句柄失败：{err}"),
-                })?;
-                let size = handle.decompressed_size().map_err(|err| TaskErrorInfo {
-                    kind: TaskErrorKind::FileRead,
-                    message: format!("读取卷 {volume_id} 的解压后总大小失败：{err}"),
-                })?;
+                let handle = export::open(kind, open_path)
+                    .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("打开卷 {volume_id} 的导出句柄失败：{err}")))?;
+                let size = handle
+                    .decompressed_size()
+                    .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("读取卷 {volume_id} 的解压后总大小失败：{err}")))?;
                 Ok::<_, TaskErrorInfo>((handle, size))
             })
             .await
@@ -364,10 +361,7 @@ impl CompressionCacheService {
             tokio::task::spawn_blocking(move || handle.export_images(&target))
                 .await
                 .map_err(|err| TaskErrorInfo::internal(format!("导出卷 {} 图片的阻塞任务失败：{err}", volume.id)))?
-                .map_err(|err| TaskErrorInfo {
-                    kind: TaskErrorKind::FileRead,
-                    message: format!("导出卷 {} 图片失败：{err}", volume.id),
-                })?;
+                .map_err(|err| TaskErrorInfo::new(TaskErrorKind::FileRead, format!("导出卷 {} 图片失败：{err}", volume.id)))?;
 
             let size_dir = temp.clone();
             let cached_bytes = tokio::task::spawn_blocking(move || crate::util::fs::directory_size(&size_dir, None))
@@ -599,7 +593,7 @@ impl CompressionCacheService {
                     .await;
                     match result {
                         Ok(Ok(())) => {
-                            shared_task.lock().unwrap().progress = 1.0;
+                            shared_task.lock().unwrap().report_progress(1.0);
                             Ok(())
                         }
                         Ok(Err(reason)) => Err(TaskErrorInfo::internal(reason)),

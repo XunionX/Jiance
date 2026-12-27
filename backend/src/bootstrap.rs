@@ -179,7 +179,7 @@ pub async fn run() {
     }
     cache_service.initialize().await;
 
-    let volumes = volume::init(pool.clone(), cache_service.clone());
+    let volumes = volume::init(pool.clone(), cache_service.clone(), task_service.clone());
     if let Err(err) = settings_service
         .register_module(volumes.settings_registration())
         .await
@@ -305,7 +305,7 @@ pub async fn run() {
 
     // 自动翻译功能点：模型管理加载清单并管理固定模型目录；识别 / 翻译服务各自装配推理运行时与引擎，
     // 经模型服务按模型名取模型目录。装配层只编排三者构造顺序。
-    let models = model_manager::init(AppConfig::models_dir()).expect("内置模型清单应可解析");
+    let models = model_manager::init(AppConfig::models_dir(), task_service.clone()).expect("内置模型清单应可解析");
     let recognition = recognition::init(&models);
     let translation = translation::init(&models);
 

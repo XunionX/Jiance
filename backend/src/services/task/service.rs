@@ -230,7 +230,7 @@ impl TaskService {
 
     /// 执行 future 并收敛最终结果。
     ///
-    /// 进入 future 前将非终止任务置为 Running；执行结束后按执行结果收敛：
+    /// 进入 future 前将非终止任务置为 Running 并把进度归零；执行结束后按执行结果收敛：
     /// 成功即 Succeeded，失败即 Failed 并保存错误。已终止任务不执行且不发送结束通知。
     async fn run_task(&self, task_id: String, execution: TaskExecution) {
         {
@@ -243,6 +243,7 @@ impl TaskService {
                 return;
             }
             task.status = TaskStatus::Running;
+            task.progress = 0.0;
         }
 
         let result = match AssertUnwindSafe(execution).catch_unwind().await {
@@ -320,12 +321,13 @@ mod tests {
         }
     }
 
-    /// 断言视图处于停止后的失败状态：failed、错误类型 stopped、内容「任务已停止」。
+    /// 断言视图处于停止后的失败状态：failed、错误类型 stopped、内容「任务已停止」、重试无效标注为否。
     fn assert_stopped(view: &TaskView) {
         assert_eq!(view.status(), TaskStatus::Failed);
         let error = view.error().expect("停止的任务应有错误信息");
         assert_eq!(error.kind, TaskErrorKind::Stopped);
         assert_eq!(error.message, "任务已停止");
+        assert!(!error.retry_ineffective);
     }
 
     fn take_execution(service: &TaskService, task_id: &str) -> TaskExecution {
@@ -439,10 +441,10 @@ mod tests {
             let task = service
                 .create_task(create_request(TASK_TYPE), move |shared, _| {
                     Box::pin(async move {
-                        shared.lock().unwrap().progress = 0.4;
+                        shared.lock().unwrap().report_progress(0.4);
                         progress_tx.send(0.4).unwrap();
                         continue_rx.await.unwrap();
-                        shared.lock().unwrap().progress = 0.8;
+                        shared.lock().unwrap().report_progress(0.8);
                         progress_tx.send(0.8).unwrap();
                         finish_rx.await.unwrap();
                         Ok(())
@@ -599,10 +601,7 @@ mod tests {
         #[tokio::test]
         async fn converges_failure_and_preserves_reason() {
             let service = TaskService::new();
-            let failure = TaskErrorInfo {
-                kind: TaskErrorKind::FileRead,
-                message: "执行闭包返回失败".to_owned(),
-            };
+            let failure = TaskErrorInfo::new(TaskErrorKind::FileRead, "执行闭包返回失败");
             let task = service
                 .create_task(create_request(TASK_TYPE), {
                     let failure = failure.clone();
@@ -617,6 +616,30 @@ mod tests {
             let view = service.get_task(&task_id).unwrap();
             assert_eq!(view.status(), TaskStatus::Failed);
             assert_eq!(view.error(), Some(failure));
+        }
+
+        #[tokio::test]
+        async fn converges_failure_and_preserves_retry_ineffective_flag() {
+            let service = TaskService::new();
+            let mut failure = TaskErrorInfo::internal("确定性失败");
+            failure.retry_ineffective = true;
+            let task = service
+                .create_task(create_request(TASK_TYPE), {
+                    let failure = failure.clone();
+                    move |_, _| Box::pin(async move { Err(failure) })
+                })
+                .unwrap();
+            let task_id = task.task_id();
+            let execution = take_execution(&service, &task_id);
+
+            service.clone().run_task(task_id.clone(), execution).await;
+
+            let view = service.get_task(&task_id).unwrap();
+            assert_eq!(view.status(), TaskStatus::Failed);
+            let error = view.error().expect("失败任务应有错误信息");
+            assert_eq!(error.kind, TaskErrorKind::Internal);
+            assert_eq!(error.message, "确定性失败");
+            assert!(error.retry_ineffective);
         }
 
         #[tokio::test]
@@ -758,7 +781,7 @@ mod tests {
             let task = service
                 .create_task(create_request(TASK_TYPE), move |shared, _| {
                     Box::pin(async move {
-                        shared.lock().unwrap().progress = 0.6;
+                        shared.lock().unwrap().report_progress(0.6);
                         progress_tx.send(()).unwrap();
                         release_rx.await.unwrap();
                         Ok(())

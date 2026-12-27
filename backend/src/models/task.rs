@@ -48,30 +48,39 @@ pub enum TaskStatus {
     Failed,
 }
 
-/// 任务失败或停止的错误信息：错误类型与错误内容。
+/// 任务失败或停止的错误信息：错误类型、错误内容与重试是否无效标注。
+///
+/// `retry_ineffective`（是否重试无效 / 确定性失败：重试必然同样失败）由任务创建者填写，
+/// 默认 `false`；任务系统只存储透传、不解释该标注。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskErrorInfo {
     /// 错误类型。
     pub kind: TaskErrorKind,
     /// 错误内容。
     pub message: String,
+    /// 是否重试无效（确定性失败：重试必然同样失败）；由任务创建者填写。
+    pub retry_ineffective: bool,
 }
 
 impl TaskErrorInfo {
-    /// 构造内部错误。
-    pub fn internal(message: impl Into<String>) -> Self {
+    /// 构造错误信息，只填必填的错误类型与错误内容；`retry_ineffective` 默认 `false`，
+    /// 需要标注重试无效的调用方自行置位。
+    pub fn new(kind: TaskErrorKind, message: impl Into<String>) -> Self {
         Self {
-            kind: TaskErrorKind::Internal,
+            kind,
             message: message.into(),
+            retry_ineffective: false,
         }
     }
 
-    /// 构造任务已停止的错误。
+    /// 构造内部错误；重试是否无效默认否。
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(TaskErrorKind::Internal, message)
+    }
+
+    /// 构造任务已停止的错误；重试是否无效默认否。
     pub fn stopped() -> Self {
-        Self {
-            kind: TaskErrorKind::Stopped,
-            message: "任务已停止".to_owned(),
-        }
+        Self::new(TaskErrorKind::Stopped, "任务已停止")
     }
 }
 
@@ -145,6 +154,16 @@ pub(crate) struct Task {
     pub(crate) tags: HashMap<String, String>,
     /// 由任务类型解释的详情。
     pub(crate) details: Option<Value>,
+}
+
+impl Task {
+    /// 幂等上报进度：仅 `Running` 状态写入，入参钳位到 `0.0..=1.0`；非 `Running`
+    /// （含 `Created`、`Pending` 与已终止状态）静默忽略，重复调用无副作用，不改变状态、不触发通知。
+    pub(crate) fn report_progress(&mut self, progress: f64) {
+        if self.status == TaskStatus::Running {
+            self.progress = progress.clamp(0.0, 1.0);
+        }
+    }
 }
 
 /// 单条任务的共享状态引用。
@@ -238,5 +257,57 @@ impl StopSignal {
 
     pub(crate) fn request(&self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod report_progress {
+    use super::*;
+
+    fn task_with_status(status: TaskStatus, progress: f64) -> Task {
+        Task {
+            task_id: "task-1".to_owned(),
+            task_type: "test-task".to_owned(),
+            status,
+            progress,
+            error: None,
+            tags: HashMap::new(),
+            details: None,
+        }
+    }
+
+    #[test]
+    fn writes_progress_when_running() {
+        let mut task = task_with_status(TaskStatus::Running, 0.0);
+
+        task.report_progress(0.4);
+
+        assert_eq!(task.progress, 0.4);
+        assert_eq!(task.status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn clamps_out_of_range_progress() {
+        let mut task = task_with_status(TaskStatus::Running, 0.5);
+
+        task.report_progress(-0.5);
+
+        assert_eq!(task.progress, 0.0);
+
+        task.report_progress(1.5);
+
+        assert_eq!(task.progress, 1.0);
+    }
+
+    #[test]
+    fn ignores_progress_when_not_running() {
+        let mut created = task_with_status(TaskStatus::Created, 0.2);
+        let mut failed = task_with_status(TaskStatus::Failed, 0.3);
+
+        created.report_progress(0.4);
+        failed.report_progress(0.8);
+
+        assert_eq!(created.progress, 0.2);
+        assert_eq!(failed.progress, 0.3);
     }
 }

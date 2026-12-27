@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,10 @@ use crate::config::AppConfig;
 use crate::error::{not_found_or, AppError};
 use crate::models::compression_cache::CacheDecision;
 use crate::models::settings::SettingsModuleRegistration;
-use crate::models::task::TaskErrorKind;
+use crate::models::task::{
+    CreateTaskRequest, SharedTask, StopSignal, TaskErrorInfo, TaskErrorKind, TaskListQuery,
+    TaskStatus,
+};
 use crate::models::volume::{
     Access, IOCacheStats, LabelItem, PageCacheStats, PageData, Volume, VolumeFailureType,
     VolumeInfo, VolumeListQuery, VolumeNeighborsQuery, VolumeNeighborsResponse,
@@ -25,22 +28,27 @@ use crate::models::volume::{
 };
 use crate::models::volume_kind::VolumeKind;
 use crate::services::compression_cache::CompressionCacheService;
+use crate::services::task::TaskService;
 
 use super::cache::{PageCache, PageCacheEntry};
 use super::io;
 use super::io::read::VolumeIOReadHandle;
 use super::settings::{module_def, VolumeSettings, VolumeSettingsUpdateHandler};
 
+/// 批量缩略图生成任务类型。
+const THUMBNAIL_GENERATION_TASK_TYPE: &str = "thumbnail_generation";
+
 #[derive(Clone)]
 pub struct VolumeService {
     pool: SqlitePool,
     compression_cache: CompressionCacheService,
+    task_service: TaskService,
     readers: Arc<Mutex<HashMap<i64, CachedReader>>>,
     open_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     sweeper_started: Arc<AtomicBool>,
     page_cache: Arc<Mutex<PageCache>>,
     settings: Arc<Mutex<VolumeSettings>>,
-    generating: Arc<AtomicBool>,
+    thumbnail_task_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// 读取实现缓存条目：已打开的读取实现与最后一次请求时刻。
@@ -156,16 +164,18 @@ impl VolumeService {
         compression_cache: CompressionCacheService,
         settings: VolumeSettings,
         page_cache: PageCache,
+        task_service: TaskService,
     ) -> Self {
         Self {
             pool,
             compression_cache,
+            task_service,
             readers: Arc::new(Mutex::new(HashMap::new())),
             open_locks: Arc::new(Mutex::new(HashMap::new())),
             sweeper_started: Arc::new(AtomicBool::new(false)),
             page_cache: Arc::new(Mutex::new(page_cache)),
             settings: Arc::new(Mutex::new(settings)),
-            generating: Arc::new(AtomicBool::new(false)),
+            thumbnail_task_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -969,27 +979,56 @@ impl VolumeService {
 
     // --------------------------- 批量缩略图生成 ---------------------------
 
+    /// 触发一次批量缩略图生成：按任务类型创建并启动后台任务。
+    ///
+    /// 串行化「查未结束任务 → 创建 → 启动」；同类型存在未结束任务
+    /// （`created` / `pending` / `running`）时返回 `Conflict`。任务开始时取一次缩略图参数
+    /// 快照，整批复用，并写入任务的 `details`（`max_edge` / `jpeg_quality`）；启动请求被接受
+    /// 即返回，不等待任务执行完成。
     pub async fn generate_all_thumbnails(self) -> Result<(), AppError> {
-        if self.generating.swap(true, Ordering::SeqCst) {
+        let _guard = self.thumbnail_task_lock.lock().await;
+
+        let unfinished_query = TaskListQuery {
+            task_type: Some(THUMBNAIL_GENERATION_TASK_TYPE.to_owned()),
+            statuses: vec![TaskStatus::Created, TaskStatus::Pending, TaskStatus::Running],
+            tags: HashMap::new(),
+        };
+        if !self.task_service.list_tasks(&unfinished_query).is_empty() {
             return Err(AppError::Conflict("缩略图生成任务已在执行中".into()));
         }
 
-        // 任务开始时取一次参数快照，整批复用：批内不随热更新变化，新值在下一批生效
         let params = self.thumbnail_snapshot();
-        let this = self.clone();
-        tokio::spawn(async move {
-            this.run_thumbnail_batch(params).await;
-            this.generating.store(false, Ordering::SeqCst);
-        });
-
+        let service = self.clone();
+        let view = self.task_service.create_task(
+            CreateTaskRequest {
+                task_type: THUMBNAIL_GENERATION_TASK_TYPE.to_owned(),
+                tags: HashMap::new(),
+                details: Some(
+                    serde_json::json!({ "max_edge": params.0, "jpeg_quality": params.1 }),
+                ),
+            },
+            move |shared, signal| async move {
+                service.run_thumbnail_batch(params, shared, signal).await
+            },
+        )?;
+        self.task_service.start(&view.task_id())?;
         Ok(())
     }
 
-    /// 执行一批缩略图生成：解析待处理集合，逐卷生成首页缩略图。
+    /// 执行一批缩略图生成：解析待处理集合，逐卷生成首页缩略图并更新任务进度。
     ///
     /// 整批的每次生成都用传入的 `params`（任务开始时的快照），不在循环内逐张读缓存——
     /// 一次任务即一个事务，同批产物参数一致、日志留痕可追溯。
-    async fn run_thumbnail_batch(&self, params: (u32, u8)) {
+    ///
+    /// 每完成一卷（无论成败）把任务进度更新为已完成卷数 / 待处理总数，待处理总数为 0 时
+    /// 结束时置 1.0；逐卷失败只记日志、整批仍成功收尾。每卷开始处理前检查停止信号，置位即
+    /// 不再派发新卷，等待已派发卷结束后返回停止错误。
+    async fn run_thumbnail_batch(
+        &self,
+        params: (u32, u8),
+        shared: SharedTask,
+        signal: StopSignal,
+    ) -> Result<(), TaskErrorInfo> {
         let mut on_disk: Vec<String> = Vec::new();
         if let Ok(mut entries) = tokio::fs::read_dir(AppConfig::thumb_dir()).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1015,29 +1054,48 @@ impl VolumeService {
                 .unwrap_or_default()
         };
 
+        let total = to_process.len();
         log::info!(
             "批量缩略图任务开始：max_edge={}, jpeg_quality={}，待处理 {} 卷",
             params.0,
             params.1,
-            to_process.len()
+            total
         );
 
+        let completed = Arc::new(AtomicUsize::new(0));
         let sem = Arc::new(tokio::sync::Semaphore::new(4));
-        let mut handles = Vec::with_capacity(to_process.len());
+        let mut handles = Vec::with_capacity(total);
+        let mut stopped = false;
         for (id,) in to_process {
+            if signal.is_stopped() {
+                stopped = true;
+                break;
+            }
             let permit = sem.clone().acquire_owned().await.unwrap();
+            if signal.is_stopped() {
+                stopped = true;
+                break;
+            }
             let svc = self.clone();
+            let task = Arc::clone(&shared);
+            let completed = Arc::clone(&completed);
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
                 // 打开层统一补齐（页数 / 索引 + 指纹）；随后缺封面卷生成缩略图时
                 // 复用缓存读取实现，整卷只构造一次读取实现
                 if let Err(e) = svc.ensure_open_state(id).await {
                     log::debug!("[io] 批量处理打开失败: volume={}, err={}", id, e);
-                    return;
+                } else {
+                    match svc.thumbnail_with_params(id, 0, params).await {
+                        Ok(_) => log::debug!("缩略图已生成: volume={}", id),
+                        Err(e) => log::warn!("缩略图生成失败: volume={}, err={}", id, e),
+                    }
                 }
-                match svc.thumbnail_with_params(id, 0, params).await {
-                    Ok(_) => log::debug!("缩略图已生成: volume={}", id),
-                    Err(e) => log::warn!("缩略图生成失败: volume={}, err={}", id, e),
+                let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                if total > 0 {
+                    task.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .report_progress(done as f64 / total as f64);
                 }
             }));
         }
@@ -1045,7 +1103,18 @@ impl VolumeService {
             let _ = h.await;
         }
 
+        if stopped {
+            return Err(TaskErrorInfo::stopped());
+        }
+        if total == 0 {
+            shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .report_progress(1.0);
+        }
+
         log::info!("批量缩略图生成结束");
+        Ok(())
     }
 
     // --------------------------- 清理 ---------------------------

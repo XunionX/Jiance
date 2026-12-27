@@ -4,45 +4,55 @@
 //! 模型管理服务的对外功能面：列表与状态、下载、模型地址、删除与待删重试。
 //!
 //! 能力：
-//! - 模型列表与状态判定（由下载瞬态、待删标记与模型目录文件共同决定）
-//! - 模型下载触发（后台进行，进度经列表查询上报）
+//! - 模型列表与状态判定（由该模型的下载任务、待删标记、模型目录文件与删除清除标记共同决定）
+//! - 模型下载触发（创建并启动下载任务，进度经任务记录上报；该模型最近一次下载任务失败且标注重试无效时重复触发直接返回该失败，不新建任务且无解除路径）
 //! - 模型地址（按模型名给出固定子目录）
-//! - 删除模型（下载中拒绝；删不掉的文件保留，模型进入待删状态）
+//! - 删除模型（存在未结束下载任务时拒绝；删不掉的文件保留，模型进入待删状态；删除成功后清除失败呈现，不解除下载失败拦截）
 //! - 待删模型的删除补偿（后台周期重试，进程重启后首轮即继续）
 //!
-//! 边界：下载的执行与校验落位在下载子模块；本文件触发下载、读取下载瞬态，并在删除成功时清理该瞬态。
+//! 边界：下载的执行与校验落位在下载子模块；本文件创建并启动下载任务、派生模型状态，并维护失败清除标记。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::ModelError;
 use crate::models::model_manager::{Manifest, ModelInfo, ModelSpec, ModelStatus};
-
-use super::download::Transient;
+use crate::models::task::{CreateTaskRequest, TaskListQuery, TaskStatus};
+use crate::services::task::TaskService;
 
 /// 待删标记文件名：模型子目录内出现该文件即表示删除未完成。
 const DELETING_MARKER: &str = ".deleting";
 /// 待删模型的重试间隔。
 const DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 模型下载任务的任务类型。
+const MODEL_DOWNLOAD_TASK_TYPE: &str = "model_download";
+/// 模型下载任务标识所属模型的标签键。
+const MODEL_NAME_TAG: &str = "model_name";
 
-/// 模型管理服务：持有清单、模型目录、HTTP 客户端与下载瞬态。
+/// 模型管理服务：持有清单、模型目录、HTTP 客户端、任务服务、下载触发串行化锁与失败清除标记。
 #[derive(Clone)]
 pub struct ModelService {
     models_dir: PathBuf,
     pub(super) client: reqwest::Client,
     pub(super) manifest: Manifest,
-    pub(super) state: Arc<Mutex<HashMap<String, Transient>>>,
+    task_service: TaskService,
+    /// 串行化「查未结束下载任务 → 创建 → 启动」区间。
+    download_guard: Arc<Mutex<()>>,
+    /// 删除成功后记入、该模型创建下载任务时移除的模型名集合；用于清除该模型的失败呈现。
+    cleared_failures: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ModelService {
-    pub(super) fn new(models_dir: PathBuf, manifest: Manifest) -> Self {
+    pub(super) fn new(models_dir: PathBuf, manifest: Manifest, task_service: TaskService) -> Self {
         Self {
             models_dir,
             client: reqwest::Client::new(),
             manifest,
-            state: Arc::new(Mutex::new(HashMap::new())),
+            task_service,
+            download_guard: Arc::new(Mutex::new(())),
+            cleared_failures: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -55,31 +65,70 @@ impl ModelService {
             .collect()
     }
 
-    /// 触发一次后台下载：立即返回（状态置为下载中），实际下载与校验在后台进行。
+    /// 触发一次后台下载：创建并启动模型下载任务，立即返回（状态为下载中），实际下载与校验在任务中执行。
     ///
-    /// 未知模型 → `Unknown`；该模型已在下载中 → `Conflict`。
+    /// 未知模型 → `Unknown`；该模型存在未结束的下载任务 → `Conflict`；该模型最近一次下载任务为
+    /// `failed` 且其错误标注重试无效 → `Download`（返回该次失败内容，不新建任务、不改任何标记；
+    /// 该拦截无解除路径，删除模型不解除，进程重启清空任务后恢复）。
     pub fn download(&self, name: &str) -> Result<ModelInfo, ModelError> {
         let spec = self.find(name)?;
         let model_name = spec.name.clone();
-        {
-            let mut state = self.state.lock().unwrap();
-            if matches!(state.get(&model_name), Some(Transient::Downloading { .. })) {
-                return Err(ModelError::Conflict(format!("模型 {model_name} 正在下载中")));
-            }
-            state.insert(
-                model_name.clone(),
-                Transient::Downloading {
-                    downloaded: 0,
-                    total: None,
-                },
-            );
+        // 串行化「查未结束下载任务 → 创建 → 启动」区间：并发触发不会为同一模型建出两个任务
+        let _guard = self
+            .download_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let task_query = TaskListQuery {
+            task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
+            statuses: Vec::new(),
+            tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), model_name.clone())]),
+        };
+        let tasks = self.task_service.list_tasks(&task_query);
+        if tasks.iter().any(|task| {
+            matches!(
+                task.status(),
+                TaskStatus::Created | TaskStatus::Pending | TaskStatus::Running
+            )
+        }) {
+            return Err(ModelError::Conflict(format!("模型 {model_name} 正在下载中")));
         }
-        let info = self.info(spec);
+        if let Some(message) = tasks
+            .last()
+            .filter(|task| task.status() == TaskStatus::Failed)
+            .and_then(|task| task.error())
+            .filter(|error| error.retry_ineffective)
+            .map(|error| error.message)
+        {
+            return Err(ModelError::Download(message));
+        }
+
+        self.cleared_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&model_name);
+
+        let total_bytes: u64 = spec.files.iter().map(|file| file.size).sum();
         let service = self.clone();
-        tokio::spawn(async move {
-            let _ = service.run_download(&model_name).await;
-        });
-        Ok(info)
+        let task_name = model_name.clone();
+        let view = self
+            .task_service
+            .create_task(
+                CreateTaskRequest {
+                    task_type: MODEL_DOWNLOAD_TASK_TYPE.to_owned(),
+                    tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), model_name.clone())]),
+                    details: Some(serde_json::json!({ "total_bytes": total_bytes })),
+                },
+                move |shared, signal| async move {
+                    service.run_download(&task_name, shared, signal).await
+                },
+            )
+            .map_err(|err| ModelError::Download(format!("创建模型 {model_name} 的下载任务失败：{err}")))?;
+        self.task_service
+            .start(&view.task_id())
+            .map_err(|err| ModelError::Download(format!("启动模型 {model_name} 的下载任务失败：{err}")))?;
+
+        Ok(self.info(spec))
     }
 
     /// 模型固定子目录 `<models_dir>/<模型子目录>`；清单无此模型返回 `None`。
@@ -92,18 +141,21 @@ impl ModelService {
     }
 
     /// 删除模型：删除固定路径文件；删不掉的文件保留，模型进入待删状态，由后台周期重试删除。
+    /// 删除成功后记入失败清除标记（用于状态呈现），不解除已标注重试无效的下载失败拦截。
     ///
-    /// 未知模型 → `Unknown`；该模型正在下载中 → `Conflict`。
+    /// 未知模型 → `Unknown`；该模型存在未结束的下载任务 → `Conflict`。
     pub async fn delete(&self, name: &str) -> Result<ModelInfo, ModelError> {
         let spec = self.find(name)?;
-        {
-            let state = self.state.lock().unwrap();
-            if matches!(state.get(&spec.name), Some(Transient::Downloading { .. })) {
-                return Err(ModelError::Conflict(format!(
-                    "模型 {} 正在下载中，无法删除",
-                    spec.name
-                )));
-            }
+        let unfinished_query = TaskListQuery {
+            task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
+            statuses: vec![TaskStatus::Created, TaskStatus::Pending, TaskStatus::Running],
+            tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), spec.name.clone())]),
+        };
+        if !self.task_service.list_tasks(&unfinished_query).is_empty() {
+            return Err(ModelError::Conflict(format!(
+                "模型 {} 正在下载中，无法删除",
+                spec.name
+            )));
         }
         let dir = self.dir_path_of(spec);
         let marker = dir.join(DELETING_MARKER);
@@ -117,7 +169,10 @@ impl ModelService {
             }
         }
         tokio::fs::remove_file(&marker).await?;
-        self.state.lock().unwrap().remove(&spec.name);
+        self.cleared_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(spec.name.clone());
         log::info!("模型 {} 已删除", spec.name);
         Ok(self.info(spec))
     }
@@ -184,11 +239,17 @@ impl ModelService {
         self.dir_path_of(spec).join(file_name)
     }
 
-    /// 组装单个模型的对外状态：下载中优先；带待删标记按未就绪；文件齐备即就绪；文件不齐且上次下载失败按失败；其余未就绪。
+    /// 组装单个模型的对外状态：存在未结束下载任务为下载中；带待删标记按未就绪；文件齐备即就绪；
+    /// 最近一次下载任务失败且未被删除清除为失败；其余未就绪。
     ///
     /// 就绪判定 = 固定文件集合齐备；大小 = 各文件字节数之和。
     fn info(&self, spec: &ModelSpec) -> ModelInfo {
-        let transient = self.state.lock().unwrap().get(&spec.name).cloned();
+        let task_query = TaskListQuery {
+            task_type: Some(MODEL_DOWNLOAD_TASK_TYPE.to_owned()),
+            statuses: Vec::new(),
+            tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), spec.name.clone())]),
+        };
+        let tasks = self.task_service.list_tasks(&task_query);
         let dir = self.dir_path_of(spec);
         let include = |path: &Path| {
             path.file_name().is_some_and(|name| {
@@ -205,20 +266,28 @@ impl ModelService {
             }
         }
         let pending_deletion = std::fs::metadata(dir.join(DELETING_MARKER)).is_ok();
-        let (status, downloaded_bytes, total_bytes) = match &transient {
-            Some(Transient::Downloading { downloaded, total }) => {
-                (ModelStatus::Downloading, *downloaded, *total)
-            }
-            _ if pending_deletion => (ModelStatus::NotReady, 0, None),
-            _ => {
-                if all_present {
-                    (ModelStatus::Ready, 0, None)
-                } else if matches!(transient, Some(Transient::Failed)) {
-                    (ModelStatus::Failed, 0, None)
-                } else {
-                    (ModelStatus::NotReady, 0, None)
-                }
-            }
+        let unfinished = tasks.iter().find(|task| {
+            matches!(
+                task.status(),
+                TaskStatus::Created | TaskStatus::Pending | TaskStatus::Running
+            )
+        });
+        let status = if unfinished.is_some() {
+            ModelStatus::Downloading
+        } else if pending_deletion {
+            ModelStatus::NotReady
+        } else if all_present {
+            ModelStatus::Ready
+        } else if tasks.last().is_some_and(|task| task.status() == TaskStatus::Failed)
+            && !self
+                .cleared_failures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(&spec.name)
+        {
+            ModelStatus::Failed
+        } else {
+            ModelStatus::NotReady
         };
         ModelInfo {
             name: spec.name.to_string(),
@@ -229,8 +298,6 @@ impl ModelService {
             } else {
                 None
             },
-            downloaded_bytes,
-            total_bytes,
         }
     }
 }
@@ -239,67 +306,9 @@ impl ModelService {
 mod tests {
     use super::*;
 
-    use sha2::{Digest, Sha256};
-
     use crate::models::model_manager::{ChecksumKind, ModelFile, ModelPurpose};
 
-    /// 测试用模型目录根：只参与路径派生，不落真实文件系统。
-    const MODELS_DIR: &str = "/models";
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        hex::encode(hasher.finalize())
-    }
-
     const SAMPLE_BASE: &str = "https://example.test";
-    const SAMPLE_REPO: &str = "example/repo";
-    const SAMPLE_REPO_PATH: &str = "sample/model.bin";
-
-    /// 声明一个文件：官方哈希取内容 SHA-256，字节数取内容长度。
-    fn sha256_file(file_name: &str, repo_path: &str, body: &[u8]) -> ModelFile {
-        ModelFile {
-            file_name: file_name.to_string(),
-            repo_path: repo_path.to_string(),
-            checksum: sha256_hex(body),
-            checksum_kind: ChecksumKind::Sha256,
-            size: body.len() as u64,
-        }
-    }
-
-    /// 单模型清单：子目录 `sample`，文件集合由调用方给出。
-    fn manifest_with(files: Vec<ModelFile>) -> Manifest {
-        Manifest {
-            source_base: SAMPLE_BASE.to_string(),
-            models: vec![ModelSpec {
-                name: "sample".to_string(),
-                purpose: ModelPurpose::Detection,
-                dir: "sample".to_string(),
-                repo: SAMPLE_REPO.to_string(),
-                revision: "v1".to_string(),
-                files,
-            }],
-        }
-    }
-
-    /// 模型目录根为 MODELS_DIR 的服务。
-    fn service(files: Vec<ModelFile>) -> ModelService {
-        ModelService::new(PathBuf::from(MODELS_DIR), manifest_with(files))
-    }
-
-    mod download {
-        use super::*;
-
-        /// 异常：模型已在下载中时重复触发下载 → Conflict。
-        #[tokio::test]
-        async fn download_conflicts_when_already_downloading() {
-            let svc = service(vec![sha256_file("model.bin", SAMPLE_REPO_PATH, b"")]);
-            svc.set_downloading("sample", 3, Some(10));
-
-            let err = svc.download("sample").unwrap_err();
-            assert!(matches!(err, ModelError::Conflict(_)), "got: {err:?}");
-        }
-    }
 
     mod file_url {
         use super::*;
