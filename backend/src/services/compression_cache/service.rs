@@ -281,6 +281,7 @@ impl CompressionCacheService {
             .create_task(
                 CreateTaskRequest {
                     task_type: DECOMPRESSION_TASK_TYPE.to_owned(),
+                    display_name: Some("解压".to_owned()),
                     tags,
                     details: None,
                 },
@@ -582,6 +583,7 @@ impl CompressionCacheService {
             let view = match self.task_service.create_task(
                 CreateTaskRequest {
                     task_type: MIGRATION_TASK_TYPE.to_owned(),
+                    display_name: Some("迁移压缩缓存".to_owned()),
                     tags: HashMap::new(),
                     details: None,
                 },

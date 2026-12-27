@@ -61,6 +61,7 @@ const MODEL_DOWNLOAD_TASK_TYPE = 'model_download';
 interface TaskVo {
   readonly task_id: string;
   readonly task_type: string;
+  readonly display_name: string;
   readonly status: string;
   readonly progress: number;
   readonly failure_reason: string | null;
@@ -393,6 +394,7 @@ test.describe('Model download (fake manifest)', () => {
 
       const failed = await waitForNewTask(request, NOT_FOUND_MODEL, before, 'failed');
       expect(failed.task_type).toBe(MODEL_DOWNLOAD_TASK_TYPE);
+      expect(failed.display_name).toBe('下载模型');
       expect(failed.tags.model_name).toBe(NOT_FOUND_MODEL);
       const failureReason = failed.failure_reason ?? '';
       expect(failureReason.length).toBeGreaterThan(0);
@@ -426,6 +428,7 @@ test.describe('Model download (fake manifest)', () => {
 
       const task = await waitForNewTask(request, SINGLE_FILE_MODEL.name, before, 'succeeded');
       expect(task.task_type).toBe(MODEL_DOWNLOAD_TASK_TYPE);
+      expect(task.display_name).toBe('下载模型');
       expect(task.tags.model_name).toBe(SINGLE_FILE_MODEL.name);
       expect(task.progress).toBe(1);
       expect(task.failure_reason).toBeNull();
@@ -488,6 +491,7 @@ test.describe('Model download (fake manifest)', () => {
       );
       expect(unfinished).toHaveLength(1);
       expect(unfinished[0].task_type).toBe(MODEL_DOWNLOAD_TASK_TYPE);
+      expect(unfinished[0].display_name).toBe('下载模型');
       expect(unfinished[0].progress).toBeGreaterThan(0);
       expect(unfinished[0].progress).toBeLessThan(1);
       expect(unfinished[0].details).toEqual({ total_bytes: totalBytes });

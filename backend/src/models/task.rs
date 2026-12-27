@@ -144,6 +144,8 @@ pub(crate) struct Task {
     pub(crate) task_id: String,
     /// 任务类型。
     pub(crate) task_type: String,
+    /// 任务显示名字；创建时确定并归一，未设置或为空字符串时取任务类型原文。
+    pub(crate) display_name: String,
     /// 当前状态。
     pub(crate) status: TaskStatus,
     /// 任务进度，范围 0..1。
@@ -190,6 +192,12 @@ impl TaskView {
         task.task_type.clone()
     }
 
+    /// 返回任务显示名字；创建时确定，未设置显示名字时取任务类型原文。
+    pub fn display_name(&self) -> String {
+        let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
+        task.display_name.clone()
+    }
+
     pub fn status(&self) -> TaskStatus {
         let task = self.task.lock().unwrap_or_else(|error| error.into_inner());
         task.status
@@ -222,6 +230,8 @@ impl TaskView {
 pub struct TaskVo {
     pub(crate) task_id: String,
     pub(crate) task_type: String,
+    /// 任务显示名字；创建时确定，恒为非空。
+    pub(crate) display_name: String,
     pub(crate) status: TaskStatus,
     pub(crate) progress: f64,
     pub(crate) failure_reason: Option<String>,
@@ -234,6 +244,8 @@ pub struct TaskVo {
 pub struct CreateTaskRequest {
     /// 任务类型；必须非空。
     pub task_type: String,
+    /// 任务显示名字；未设置或为空字符串时取任务类型原文。
+    pub display_name: Option<String>,
     /// 标签键值；空 map 表示任务无标签。
     #[serde(default)]
     pub tags: HashMap<String, String>,
@@ -268,6 +280,7 @@ mod report_progress {
         Task {
             task_id: "task-1".to_owned(),
             task_type: "test-task".to_owned(),
+            display_name: "test-task".to_owned(),
             status,
             progress,
             error: None,

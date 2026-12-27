@@ -75,9 +75,14 @@ impl TaskService {
         }
 
         let task_id = next_task_id();
+        let display_name = request
+            .display_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| request.task_type.clone());
         let task = Arc::new(Mutex::new(Task {
             task_id: task_id.clone(),
             task_type: request.task_type,
+            display_name,
             status: TaskStatus::Created,
             progress: 0.0,
             error: None,
@@ -307,6 +312,7 @@ mod tests {
     fn create_request(task_type: &str) -> CreateTaskRequest {
         CreateTaskRequest {
             task_type: task_type.to_owned(),
+            display_name: None,
             tags: HashMap::new(),
             details: Some(serde_json::json!({ "source": "memory" })),
         }
@@ -363,6 +369,7 @@ mod tests {
             assert_eq!(future_calls.load(Ordering::SeqCst), 0);
             assert!(!task.task_id().is_empty());
             assert_eq!(task.task_type(), TASK_TYPE);
+            assert_eq!(task.display_name(), TASK_TYPE);
             assert_eq!(task.status(), TaskStatus::Created);
             assert_eq!(task.progress(), 0.0);
             assert_eq!(task.error(), None);
@@ -372,6 +379,7 @@ mod tests {
             let view = service.get_task(&task.task_id()).unwrap();
             assert_eq!(view.task_id(), task.task_id());
             assert_eq!(view.task_type(), TASK_TYPE);
+            assert_eq!(view.display_name(), TASK_TYPE);
             assert_eq!(view.status(), TaskStatus::Created);
             assert_eq!(view.progress(), 0.0);
             assert_eq!(view.error(), None);
@@ -398,6 +406,43 @@ mod tests {
             assert!(matches!(error, TaskError::EmptyTaskType));
             assert_eq!(closure_calls.load(Ordering::SeqCst), 0);
             assert!(service.list_tasks(&TaskListQuery::default()).is_empty());
+        }
+
+        #[tokio::test]
+        async fn display_name_falls_back_to_task_type_when_absent_or_empty() {
+            let service = TaskService::new();
+            let absent = service
+                .create_task(create_request(TASK_TYPE), |_, _| Box::pin(async { Ok(()) }))
+                .unwrap();
+            let empty = service
+                .create_task(
+                    CreateTaskRequest {
+                        display_name: Some(String::new()),
+                        ..create_request(TASK_TYPE)
+                    },
+                    |_, _| Box::pin(async { Ok(()) }),
+                )
+                .unwrap();
+
+            assert_eq!(absent.display_name(), TASK_TYPE);
+            assert_eq!(empty.display_name(), TASK_TYPE);
+        }
+
+        #[tokio::test]
+        async fn keeps_given_display_name_and_task_type() {
+            let service = TaskService::new();
+            let task = service
+                .create_task(
+                    CreateTaskRequest {
+                        display_name: Some("自定义名".to_owned()),
+                        ..create_request(TASK_TYPE)
+                    },
+                    |_, _| Box::pin(async { Ok(()) }),
+                )
+                .unwrap();
+
+            assert_eq!(task.display_name(), "自定义名");
+            assert_eq!(task.task_type(), TASK_TYPE);
         }
     }
 

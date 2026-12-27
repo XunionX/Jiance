@@ -33,6 +33,7 @@ fn to_vo(view: TaskView) -> TaskVo {
     TaskVo {
         task_id: view.task_id(),
         task_type: view.task_type(),
+        display_name: view.display_name(),
         status: view.status(),
         progress: view.progress(),
         failure_reason: view.error().map(|error| error.message),

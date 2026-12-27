@@ -155,6 +155,8 @@ export type TaskStatus = 'created' | 'pending' | 'running' | 'succeeded' | 'fail
 export interface Task {
   task_id: string;
   task_type: string;
+  /** 任务显示名字；创建时确定，未设置显示名字时为任务类型原文。 */
+  display_name: string;
   status: TaskStatus;
   /** 任务进度，范围 0..1。 */
   progress: number;

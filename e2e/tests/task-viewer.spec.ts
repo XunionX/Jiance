@@ -13,10 +13,14 @@
  *   鼠标移入浮窗保持显示，鼠标移出按钮与浮窗约 300ms 后浮窗消失；浮窗隐藏时不渲染任何节点，页面 aside 唯一
  * - 无关闭按钮；不写入本地存储；按 Escape 不关闭浮窗
  * - 浮窗右边缘贴侧栏左边缘、宽高相近且纵向与任务按钮对齐；隐藏后不渲染任何节点
- * - 条目为两行卡片：第一行任务类型原文、任务标识原文、进度条与百分比；
- *   第二行标签键值 / 失败原因，两者皆无时不渲染第二行；条目内不出现状态文字；状态由进度条填充颜色体现
+ * - 列表页每个任务为单行卡片：左侧百分比文本、分隔线、任务显示名字（过长省略）与右端「详细信息」箭头按钮；
+ *   卡片不呈现任务标识、标签键值与失败原因，条目内不出现状态文字；进度以卡片底色填充表达，
+ *   填充宽度对应进度，填充色与百分比文本色同为任务状态色
+ * - 点击「详细信息」整框切换为详细页：顶部一行仅「返回」按钮（非标题），内容依次为失败原因、标签表格与详情文本；
+ *   无标签呈现「无标签」、无详情呈现「无详情」；点击「返回」回到列表页
+ * - 浮窗隐藏后重新悬停回到列表页；详细页随轮询实时刷新；轮询列表不含当前详细任务时回到列表页
  * - 排序进行中优先、组内按任务标识降序；查询请求体为 `{}`
- * - 空任务列表显示「暂无任务」
+ * - 空任务列表显示「暂无任务」；尚未取得首批数据时显示加载占位
  * - 浮窗消失后停止发出任务查询请求，重新悬停恢复
  * - 任务查询返回 500 时浮窗不崩溃、保留上次数据或加载占位、无页面错误
  * - 同一时刻只显示一个悬停面板：任务浮窗显示期间键盘打开扫描菜单，任务浮窗立即消失
@@ -38,6 +42,7 @@ const FIXED_TASKS = [
   {
     task_id: 'task-0001',
     task_type: 'compression_cache_move',
+    display_name: '迁移压缩缓存',
     status: 'succeeded',
     progress: 1,
     failure_reason: null,
@@ -47,15 +52,17 @@ const FIXED_TASKS = [
   {
     task_id: 'task-0002',
     task_type: 'unknown_kind',
+    display_name: 'unknown_kind',
     status: 'failed',
     progress: 1,
     failure_reason: '压缩包损坏',
     tags: { volume_id: '7' },
-    details: null,
+    details: { code: 'corrupt' },
   },
   {
     task_id: 'task-0003',
     task_type: 'decompression',
+    display_name: '解压',
     status: 'running',
     progress: 0.455,
     failure_reason: null,
@@ -65,6 +72,7 @@ const FIXED_TASKS = [
   {
     task_id: 'task-0004',
     task_type: 'decompression',
+    display_name: '解压',
     status: 'created',
     progress: 0,
     failure_reason: null,
@@ -74,6 +82,7 @@ const FIXED_TASKS = [
   {
     task_id: 'task-0005',
     task_type: 'decompression',
+    display_name: '解压',
     status: 'pending',
     progress: 0.2,
     failure_reason: null,
@@ -83,6 +92,7 @@ const FIXED_TASKS = [
   {
     task_id: 'task-0006',
     task_type: 'decompression',
+    display_name: '解压',
     status: 'running',
     progress: 0.1,
     failure_reason: null,
@@ -118,21 +128,22 @@ async function openViewer(page: import('@playwright/test').Page): Promise<void> 
   await expect(page.getByTestId(VIEWER)).toBeVisible();
 }
 
-/** 将鼠标移出按钮与浮窗并等待浮窗消失。 */
+/** 将鼠标分步移出按钮与浮窗并等待浮窗消失。 */
 async function dismissViewer(page: import('@playwright/test').Page): Promise<void> {
-  await page.mouse.move(1200, 650);
+  await page.mouse.move(600, 650, { steps: 5 });
+  await page.mouse.move(1200, 650, { steps: 5 });
   await expect(page.getByTestId(VIEWER)).toHaveCount(0);
 }
 
-/** 读取条目进度条填充的百分比宽度与已计算背景色。 */
+/** 读取条目进度填充的百分比宽度与已计算背景色。 */
 async function progressFillOf(
   item: import('@playwright/test').Locator,
 ): Promise<{ width: string; color: string }> {
   return item.evaluate((el) => {
-    const fill = Array.from(el.querySelectorAll<HTMLElement>('div')).find(
+    const fill = Array.from(el.querySelectorAll<HTMLElement>('*')).find(
       (node) => node.style.width !== '',
     );
-    if (!fill) throw new Error('未找到进度条填充元素');
+    if (!fill) throw new Error('未找到进度填充元素');
     return { width: fill.style.width, color: getComputedStyle(fill).backgroundColor };
   });
 }
@@ -249,10 +260,10 @@ test.describe('任务进度查看器', () => {
   });
 
   /**
-   * 正常 - 任务浮窗条目应该以两行卡片呈现并由进度条颜色区分状态，条目内不出现状态文字
-   * 覆盖：docs/任务系统.md 的条目内容
+   * 正常 - 任务条目应该呈现单行进度填充卡片且以颜色区分状态，不出现状态文字
+   * 覆盖：docs/任务系统.md 的条目内容与详细页（列表页单行卡片：百分比、分隔线与显示名字、「详细信息」按钮，进度以卡片底色填充表达）
    */
-  test('正常 - 任务条目应该呈现两行卡片且以进度条颜色区分状态，不出现状态文字', async ({ page }) => {
+  test('正常 - 任务条目应该呈现单行进度填充卡片且以颜色区分状态，不出现状态文字', async ({ page }) => {
     const { handler } = await stubTasks(page, FIXED_TASKS);
     try {
       await page.goto('/');
@@ -262,67 +273,93 @@ test.describe('任务进度查看器', () => {
       const items = page.getByTestId(ITEM);
       await expect(items).toHaveCount(6);
 
-      // 条目内不出现状态文字（状态只由进度条颜色体现），也不出现中文类型名或「卷 N」译文
+      // 条目内不出现状态文字（状态只由进度填充与百分比文本颜色体现），也不出现「卷 N」译文
       const viewerText = await page.getByTestId(VIEWER).innerText();
       expect(viewerText).not.toMatch(/已创建|等待中|进行中|成功|失败/);
-      expect(viewerText).not.toMatch(/解压|缓存迁移|卷 \d/);
+      expect(viewerText).not.toMatch(/卷 \d/);
 
-      // 第一行：任务类型原文 + 任务标识原文 + 进度条与百分比；第二行：标签键值 / 失败原因
+      // 卡片不呈现任务标识、标签键值与失败原因
+      expect(viewerText).not.toContain('volume_id');
+      expect(viewerText).not.toContain('压缩包损坏');
+      expect(viewerText).not.toMatch(/task-\d/);
+
       // 排序后顺序：0006(running) → 0003(running) → 0005(pending) → 0004(created) → 0002(failed) → 0001(succeeded)
-      await expect(items.nth(0)).toHaveAttribute('data-status', 'running');
-      await expect(items.nth(0)).toContainText('decompression');
-      await expect(items.nth(0)).toContainText('task-0006');
-      await expect(items.nth(0)).toContainText('10%');
-      await expect(items.nth(0)).not.toContainText('volume_id');
-      await expect(items.nth(0).locator(':scope > div')).toHaveCount(1);
+      // 每张卡片为单行：百分比文本、分隔线、显示名字与箭头「详细信息」按钮
+      const expectedOrder = [
+        ['running', '解压', '10%'],
+        ['running', '解压', '46%'],
+        ['pending', '解压', '20%'],
+        ['created', '解压', '0%'],
+        ['failed', 'unknown_kind', '100%'],
+        ['succeeded', '迁移压缩缓存', '100%'],
+      ] as const;
+      for (const [index, [status, displayName, percent]] of expectedOrder.entries()) {
+        const item = items.nth(index);
+        await expect(item).toHaveAttribute('data-status', status);
+        await expect(item).not.toContainText('decompression');
+        await expect(item).not.toContainText('compression_cache_move');
 
-      await expect(items.nth(1)).toHaveAttribute('data-status', 'running');
-      await expect(items.nth(1)).toContainText('decompression');
-      await expect(items.nth(1)).toContainText('task-0003');
-      await expect(items.nth(1)).toContainText('46%');
-      await expect(items.nth(1)).toContainText('volume_id=42');
-      await expect(items.nth(1).locator(':scope > div')).toHaveCount(2);
-      expect((await progressFillOf(items.nth(1))).width).toBe('46%');
+        // 百分比文本、显示名字与箭头详细信息按钮
+        await expect(item.getByText(percent, { exact: true })).toBeVisible();
+        const nameText = item.getByText(displayName, { exact: true });
+        await expect(nameText).toBeVisible();
+        await expect(nameText).not.toContainText(/task-\d/);
+        const detailButton = item.getByRole('button', { name: '详细信息' });
+        await expect(detailButton).toHaveCount(1);
+        await expect(detailButton).toBeEnabled();
+        await expect(detailButton).toHaveAttribute('title', '详细信息');
 
-      await expect(items.nth(2)).toHaveAttribute('data-status', 'pending');
-      await expect(items.nth(2)).toContainText('task-0005');
-      await expect(items.nth(2)).toContainText('20%');
-      await expect(items.nth(2).locator(':scope > div')).toHaveCount(1);
+        // 名字单行省略
+        const nameStyle = await nameText.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return { textOverflow: style.textOverflow, whiteSpace: style.whiteSpace };
+        });
+        expect(nameStyle).toEqual({ textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
 
-      await expect(items.nth(3)).toHaveAttribute('data-status', 'created');
-      await expect(items.nth(3)).toContainText('task-0004');
-      await expect(items.nth(3)).toContainText('0%');
-      await expect(items.nth(3).locator(':scope > div')).toHaveCount(1);
+        // 进度填充宽度与百分比一致
+        expect((await progressFillOf(item)).width).toBe(percent);
+      }
 
-      // 任务类型原文（未知类型同样按原文）；failed 且失败原因非空时呈现失败原因与标签键值
-      await expect(items.nth(4)).toHaveAttribute('data-status', 'failed');
-      await expect(items.nth(4)).toContainText('unknown_kind');
-      await expect(items.nth(4)).toContainText('task-0002');
-      await expect(items.nth(4)).toContainText('100%');
-      await expect(items.nth(4)).toContainText('压缩包损坏');
-      await expect(items.nth(4)).toContainText('volume_id=7');
-      await expect(items.nth(4).locator(':scope > div')).toHaveCount(2);
+      // 卡片等高
+      const heights = await items.evaluateAll((els) =>
+        els.map((el) => el.getBoundingClientRect().height),
+      );
+      expect(new Set(heights).size).toBe(1);
 
-      await expect(items.nth(5)).toHaveAttribute('data-status', 'succeeded');
-      await expect(items.nth(5)).toContainText('compression_cache_move');
-      await expect(items.nth(5)).toContainText('task-0001');
-      await expect(items.nth(5)).toContainText('100%');
-      await expect(items.nth(5).locator(':scope > div')).toHaveCount(1);
+      // 进度填充颜色按状态区分：running / succeeded / failed / created 互不相同，created 与 pending 同色
+      const itemOfStatus = (status: string) =>
+        page.locator(`[data-testid="${ITEM}"][data-status="${status}"]`).first();
+      const fillColorOf = async (status: string) => (await progressFillOf(itemOfStatus(status))).color;
+      const percentColorOf = async (status: string) =>
+        itemOfStatus(status)
+          .getByText(/^\d+%$/)
+          .first()
+          .evaluate((el) => getComputedStyle(el).color);
+      const runningFillColor = await fillColorOf('running');
+      const succeededFillColor = await fillColorOf('succeeded');
+      const failedFillColor = await fillColorOf('failed');
+      const createdFillColor = await fillColorOf('created');
+      const pendingFillColor = await fillColorOf('pending');
+      expect(
+        new Set([runningFillColor, succeededFillColor, failedFillColor, createdFillColor]).size,
+      ).toBe(4);
+      expect(pendingFillColor).toBe(createdFillColor);
 
-      // 状态由进度条填充颜色区分：running / succeeded / failed / created 互不相同，created 与 pending 同色
-      const colorOf = async (status: string) =>
-        (
-          await progressFillOf(
-            page.locator(`[data-testid="${ITEM}"][data-status="${status}"]`).first(),
-          )
-        ).color;
-      const runningColor = await colorOf('running');
-      const succeededColor = await colorOf('succeeded');
-      const failedColor = await colorOf('failed');
-      const createdColor = await colorOf('created');
-      const pendingColor = await colorOf('pending');
-      expect(new Set([runningColor, succeededColor, failedColor, createdColor]).size).toBe(4);
-      expect(pendingColor).toBe(createdColor);
+      // 百分比文本颜色亦按状态区分，created 与 pending 同色
+      const runningPercentColor = await percentColorOf('running');
+      const succeededPercentColor = await percentColorOf('succeeded');
+      const failedPercentColor = await percentColorOf('failed');
+      const createdPercentColor = await percentColorOf('created');
+      const pendingPercentColor = await percentColorOf('pending');
+      expect(
+        new Set([
+          runningPercentColor,
+          succeededPercentColor,
+          failedPercentColor,
+          createdPercentColor,
+        ]).size,
+      ).toBe(4);
+      expect(pendingPercentColor).toBe(createdPercentColor);
     } finally {
       await page.unroute(TASK_QUERY_URL, handler);
     }
@@ -350,14 +387,14 @@ test.describe('任务进度查看器', () => {
       const statuses = await items.evaluateAll((els) => els.map((el) => el.getAttribute('data-status')));
       expect(statuses).toEqual(['running', 'running', 'pending', 'created', 'failed', 'succeeded']);
 
+      // 卡片不呈现任务标识，按显示名字序列校验条目顺序（卡片文本去掉百分比前缀）
+      const displayNames = await items.evaluateAll((els) =>
+        els.map((el) => (el.textContent ?? '').trim().replace(/^\d+%/, '').trim()),
+      );
+      expect(displayNames).toEqual(['解压', '解压', '解压', '解压', 'unknown_kind', '迁移压缩缓存']);
+
       const viewerText = await page.getByTestId(VIEWER).innerText();
-      const expectedOrder = ['task-0006', 'task-0003', 'task-0005', 'task-0004', 'task-0002', 'task-0001'];
-      let lastIndex = -1;
-      for (const taskId of expectedOrder) {
-        const index = viewerText.indexOf(taskId);
-        expect(index).toBeGreaterThan(lastIndex);
-        lastIndex = index;
-      }
+      expect(viewerText).not.toMatch(/task-\d/);
     } finally {
       await page.unroute(TASK_QUERY_URL, handler);
     }
@@ -517,6 +554,190 @@ test.describe('任务进度查看器', () => {
       expect(errors).toEqual([]);
     } finally {
       await restoreRoute();
+    }
+  });
+
+  /**
+   * 正常 - 点击详细信息按钮应该进入详细页呈现失败原因、标签表格与详情文本，返回后回到列表页
+   * 覆盖：docs/任务系统.md 的条目内容与详细页、打开方式与入口（详细页返回属于查看器内部导航）
+   */
+  test('正常 - 点击详细信息按钮应该进入详细页呈现失败原因、标签表格与详情文本，返回后回到列表页', async ({ page }) => {
+    const { handler } = await stubTasks(page, FIXED_TASKS);
+    try {
+      await page.goto('/');
+      await page.waitForLoadState('networkidle');
+      await openViewer(page);
+
+      const viewer = page.getByTestId(VIEWER);
+
+      // failed 任务（显示名字 unknown_kind）：有失败原因、标签与详情
+      await page
+        .locator(`[data-testid="${ITEM}"]`)
+        .filter({ hasText: 'unknown_kind' })
+        .getByRole('button', { name: '详细信息' })
+        .click();
+
+      await expect(page.getByTestId(ITEM)).toHaveCount(0);
+      // 顶部一行非标题且仅含返回按钮
+      await expect(viewer.getByRole('heading')).toHaveCount(0);
+      const backButton = viewer.getByRole('button', { name: '返回' });
+      await expect(backButton).toBeVisible();
+      await expect(backButton.locator('..')).toHaveText('返回');
+
+      // 失败原因
+      await expect(viewer).toContainText('压缩包损坏');
+      // 标签表格：两列表头「键」「值」，行 volume_id / 7
+      const table = viewer.getByRole('table');
+      await expect(table).toBeVisible();
+      await expect(table.getByRole('columnheader')).toHaveText(['键', '值']);
+      const tagRows = table.locator('tbody tr');
+      await expect(tagRows).toHaveCount(1);
+      await expect(tagRows.locator('td')).toHaveText(['volume_id', '7']);
+      // 详情 JSON 文本
+      await expect(viewer).toContainText('"code": "corrupt"');
+      // 详细页不呈现任务显示名字、任务标识、状态与进度
+      const failedDetailText = await viewer.innerText();
+      expect(failedDetailText).not.toContain('unknown_kind');
+      expect(failedDetailText).not.toContain('task-0002');
+      expect(failedDetailText).not.toContain('100%');
+      expect(failedDetailText).not.toMatch(/已创建|等待中|进行中|成功|失败/);
+
+      // 点击返回回到列表页
+      await backButton.click();
+      await expect(page.getByTestId(ITEM)).toHaveCount(6);
+      await expect(viewer.getByRole('button', { name: '返回' })).toHaveCount(0);
+
+      // succeeded 且空标签、无详情的任务（显示名字 迁移压缩缓存）：呈现无标签与无详情
+      await page
+        .locator(`[data-testid="${ITEM}"]`)
+        .filter({ hasText: '迁移压缩缓存' })
+        .getByRole('button', { name: '详细信息' })
+        .click();
+      await expect(page.getByTestId(ITEM)).toHaveCount(0);
+      await expect(viewer).toContainText('无标签');
+      await expect(viewer).toContainText('无详情');
+      await expect(viewer.getByRole('table')).toHaveCount(0);
+      await expect(viewer).not.toContainText('压缩包损坏');
+
+      // 再次点击返回回到列表页
+      await viewer.getByRole('button', { name: '返回' }).click();
+      await expect(page.getByTestId(ITEM)).toHaveCount(6);
+      await expect(viewer.getByRole('button', { name: '返回' })).toHaveCount(0);
+    } finally {
+      await page.unroute(TASK_QUERY_URL, handler);
+    }
+  });
+
+  /**
+   * 正常 - 浮窗隐藏后再次悬停应该回到列表页
+   * 覆盖：docs/任务系统.md 的自动刷新与失败语义（浮窗隐藏后再次显示时回到列表页）
+   */
+  test('正常 - 浮窗隐藏后再次悬停应该回到列表页', async ({ page }) => {
+    const { handler } = await stubTasks(page, FIXED_TASKS);
+    try {
+      await page.goto('/');
+      await page.waitForLoadState('networkidle');
+      await openViewer(page);
+
+      // 进入详细页
+      await page
+        .locator(`[data-testid="${ITEM}"]`)
+        .filter({ hasText: 'unknown_kind' })
+        .getByRole('button', { name: '详细信息' })
+        .click();
+      await expect(page.getByTestId(VIEWER).getByRole('button', { name: '返回' })).toBeVisible();
+
+      // 鼠标移出隐藏浮窗
+      await dismissViewer(page);
+
+      // 重新悬停呈现列表页而非详细页
+      await openViewer(page);
+      await expect(page.getByTestId(ITEM)).toHaveCount(6);
+      await expect(page.getByTestId(VIEWER).getByRole('button', { name: '返回' })).toHaveCount(0);
+      await expect(page.getByTestId(VIEWER)).not.toContainText('压缩包损坏');
+    } finally {
+      await page.unroute(TASK_QUERY_URL, handler);
+    }
+  });
+
+  /**
+   * 正常 - 详细页应该随轮询刷新呈现最新任务数据
+   * 覆盖：docs/任务系统.md 的自动刷新与失败语义（详细页按最近一次成功取得的任务列表呈现并随轮询实时刷新）
+   */
+  test('正常 - 详细页应该随轮询刷新呈现最新任务数据', async ({ page }) => {
+    const tasks: Record<string, unknown>[] = FIXED_TASKS.map((task) => ({ ...task }));
+    const { handler } = await stubTasks(page, tasks);
+    try {
+      await page.goto('/');
+      await page.waitForLoadState('networkidle');
+      await openViewer(page);
+
+      await page
+        .locator(`[data-testid="${ITEM}"]`)
+        .filter({ hasText: 'unknown_kind' })
+        .getByRole('button', { name: '详细信息' })
+        .click();
+      const viewer = page.getByTestId(VIEWER);
+      await expect(viewer).toContainText('压缩包损坏');
+      await expect(viewer).toContainText('volume_id');
+
+      // 改变该任务的 mock 数据：失败原因、标签与详情变化
+      tasks[1] = {
+        ...tasks[1],
+        failure_reason: '压缩包校验失败',
+        tags: { volume_id: '7', stage: 'extract' },
+        details: { code: 'checksum_mismatch' },
+      };
+
+      // 下一轮轮询后详细页呈现新数据
+      await expect(viewer).toContainText('压缩包校验失败', { timeout: 6000 });
+      await expect(viewer).not.toContainText('压缩包损坏');
+      const table = viewer.getByRole('table');
+      await expect(table.locator('tbody tr')).toHaveCount(2);
+      await expect(table).toContainText('stage');
+      await expect(table).toContainText('extract');
+      await expect(viewer).toContainText('"code": "checksum_mismatch"');
+      await expect(page.getByTestId(ITEM)).toHaveCount(0);
+    } finally {
+      await page.unroute(TASK_QUERY_URL, handler);
+    }
+  });
+
+  /**
+   * 正常 - 轮询数据中任务不存在时应该回到列表页
+   * 覆盖：docs/任务系统.md 的自动刷新与失败语义（轮询成功取得数据后当前详细页任务不在列表中时返回列表页）
+   */
+  test('正常 - 轮询数据中任务不存在时应该回到列表页', async ({ page }) => {
+    const tasks: Record<string, unknown>[] = FIXED_TASKS.map((task) => ({ ...task }));
+    const { handler } = await stubTasks(page, tasks);
+    try {
+      await page.goto('/');
+      await page.waitForLoadState('networkidle');
+      await openViewer(page);
+
+      await page
+        .locator(`[data-testid="${ITEM}"]`)
+        .filter({ hasText: 'unknown_kind' })
+        .getByRole('button', { name: '详细信息' })
+        .click();
+      const viewer = page.getByTestId(VIEWER);
+      await expect(viewer.getByRole('button', { name: '返回' })).toBeVisible();
+
+      // 下一轮轮询返回不含当前详细任务的列表
+      tasks.splice(
+        0,
+        tasks.length,
+        ...tasks.filter((task) => task.task_id !== 'task-0002'),
+      );
+
+      await expect(page.getByTestId(ITEM)).toHaveCount(5, { timeout: 6000 });
+      await expect(viewer.getByRole('button', { name: '返回' })).toHaveCount(0);
+      await expect(viewer).not.toContainText('压缩包损坏');
+      await expect(
+        page.locator(`[data-testid="${ITEM}"]`).filter({ hasText: 'unknown_kind' }),
+      ).toHaveCount(0);
+    } finally {
+      await page.unroute(TASK_QUERY_URL, handler);
     }
   });
 });

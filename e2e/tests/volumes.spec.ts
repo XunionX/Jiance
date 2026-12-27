@@ -1260,6 +1260,7 @@ test.describe('Volume Thumbnail Cache & Params', () => {
 interface ThumbnailTaskJson {
   task_id: string;
   task_type: string;
+  display_name: string;
   status: string;
   progress: number;
   failure_reason: string | null;
@@ -1339,6 +1340,7 @@ test.describe('Batch Thumbnail Task', () => {
       expect(created.length, '触发后应新建一个 thumbnail_generation 任务').toBe(1);
       const task = created[0]!;
       expect(task.task_type).toBe('thumbnail_generation');
+      expect(task.display_name).toBe('生成缩略图');
       expect(task.tags, '批量缩略图任务无标签').toEqual({});
       expect(task.details, '批量缩略图任务 details 为触发时的参数快照').toEqual({
         max_edge: Number(settings['volume.thumbnail_max_edge']),

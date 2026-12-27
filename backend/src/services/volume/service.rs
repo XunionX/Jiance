@@ -1002,6 +1002,7 @@ impl VolumeService {
         let view = self.task_service.create_task(
             CreateTaskRequest {
                 task_type: THUMBNAIL_GENERATION_TASK_TYPE.to_owned(),
+                display_name: Some("生成缩略图".to_owned()),
                 tags: HashMap::new(),
                 details: Some(
                     serde_json::json!({ "max_edge": params.0, "jpeg_quality": params.1 }),

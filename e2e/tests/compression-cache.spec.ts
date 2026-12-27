@@ -95,6 +95,7 @@ function removeCacheDir(dir: string): void {
 interface TaskJson {
   task_id: string;
   task_type: string;
+  display_name: string;
   status: string;
   progress: number;
   failure_reason: string | null;
@@ -350,6 +351,7 @@ test.describe('缓存读取决策', () => {
       const tasks = await volumeTasks(request, vol.id);
       expect(tasks.map((t) => t.task_id)).toEqual([first.taskId]);
       expect(tasks[0]!.task_type).toBe('decompression');
+      expect(tasks[0]!.display_name).toBe('解压');
       expect(tasks[0]!.tags).toEqual({ volume_id: String(vol.id) });
 
       const finalTask = await waitTask(request, first.taskId!);
@@ -507,6 +509,7 @@ test.describe('批量取页重试', () => {
       const tasks = await volumeTasks(request, vol.id);
       expect(tasks.map((t) => t.task_id)).toEqual([firstBody.task_id]);
       expect(tasks[0]!.task_type).toBe('decompression');
+      expect(tasks[0]!.display_name).toBe('解压');
       expect(tasks[0]!.tags).toEqual({ volume_id: String(vol.id) });
       const finalTask = await waitTask(request, firstBody.task_id!);
       expect(finalTask.status).toBe('succeeded');

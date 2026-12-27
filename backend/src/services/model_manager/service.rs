@@ -116,6 +116,7 @@ impl ModelService {
             .create_task(
                 CreateTaskRequest {
                     task_type: MODEL_DOWNLOAD_TASK_TYPE.to_owned(),
+                    display_name: Some("下载模型".to_owned()),
                     tags: HashMap::from([(MODEL_NAME_TAG.to_owned(), model_name.clone())]),
                     details: Some(serde_json::json!({ "total_bytes": total_bytes })),
                 },
