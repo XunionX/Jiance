@@ -150,6 +150,48 @@ struct DispatchOutcome {
     added_ids: Vec<Option<i64>>,
 }
 
+/// 某类事件的处理方池：内部持锁的共享处理方列表。
+///
+/// 锁归池自身所有，注册、快照与名单只经池方法访问，外部无法直接持锁。
+/// 克隆共享同一底池：任一克隆上注册的处理方，其余克隆的 [`Self::snapshot`] 与 [`Self::names`]
+/// 均可见，顺序为注册序。
+struct HandlerPool<E: 'static> {
+    handlers: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<E>>>>>,
+}
+
+impl<E: 'static> Clone for HandlerPool<E> {
+    fn clone(&self) -> Self {
+        Self {
+            handlers: self.handlers.clone(),
+        }
+    }
+}
+
+impl<E: 'static> HandlerPool<E> {
+    fn new() -> Self {
+        Self {
+            handlers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 在列表尾追加一个处理方（按注册顺序执行）。
+    fn register(&self, handler: Arc<dyn VolumeEventHandler<E>>) {
+        self.handlers.lock().unwrap().push(handler);
+    }
+
+    /// 取当前处理方列表的一致快照（按注册序），锁在返回前释放。
+    ///
+    /// 调用方持有快照在锁外逐个调用处理方，分发期间的新注册不影响本次快照。
+    fn snapshot(&self) -> Vec<Arc<dyn VolumeEventHandler<E>>> {
+        self.handlers.lock().unwrap().clone()
+    }
+
+    /// 当前处理方的名字（按注册序）。
+    fn names(&self) -> Vec<&'static str> {
+        names_of(&self.handlers.lock().unwrap())
+    }
+}
+
 /// 卷事件管理器：持有连接池与按事件载荷类型组织的处理方集合。
 ///
 /// 对外只暴露两件事：注册处理方与发布事件（[`Self::push`]）——事务、分发、提交、
@@ -157,12 +199,12 @@ struct DispatchOutcome {
 #[derive(Clone)]
 pub(super) struct VolumeEventManager {
     pool: SqlitePool,
-    added: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeAddedEvent>>>>>,
-    removed: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeRemovedEvent>>>>>,
-    moved: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeMovedEvent>>>>>,
-    renamed: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeRenamedEvent>>>>>,
-    content_changed: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeContentChangedEvent>>>>>,
-    reset: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<VolumeResetEvent>>>>>,
+    added: HandlerPool<VolumeAddedEvent>,
+    removed: HandlerPool<VolumeRemovedEvent>,
+    moved: HandlerPool<VolumeMovedEvent>,
+    renamed: HandlerPool<VolumeRenamedEvent>,
+    content_changed: HandlerPool<VolumeContentChangedEvent>,
+    reset: HandlerPool<VolumeResetEvent>,
 }
 
 impl VolumeEventManager {
@@ -170,12 +212,12 @@ impl VolumeEventManager {
     pub(super) fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
-            added: Arc::new(Mutex::new(Vec::new())),
-            removed: Arc::new(Mutex::new(Vec::new())),
-            moved: Arc::new(Mutex::new(Vec::new())),
-            renamed: Arc::new(Mutex::new(Vec::new())),
-            content_changed: Arc::new(Mutex::new(Vec::new())),
-            reset: Arc::new(Mutex::new(Vec::new())),
+            added: HandlerPool::new(),
+            removed: HandlerPool::new(),
+            moved: HandlerPool::new(),
+            renamed: HandlerPool::new(),
+            content_changed: HandlerPool::new(),
+            reset: HandlerPool::new(),
         }
     }
 
@@ -211,28 +253,28 @@ impl VolumeEventManager {
     /// 卷域新增处理方（唯一写 `volume` 行、负责回填实际 id 的一方）必须在依赖回填结果的处理方
     /// 之前注册（契约见模块头注释）。
     pub(super) fn on_volume_added(&self, handler: Arc<dyn VolumeEventHandler<VolumeAddedEvent>>) {
-        self.added.lock().unwrap().push(handler);
+        self.added.register(handler);
     }
 
     /// 注册 `VolumeRemoved` 处理方；同一类型可注册多个，按注册顺序执行。
     ///
     /// 卷域删除处理方（写 `volume` 行的一方）必须第一个注册。
     pub(super) fn on_volume_removed(&self, handler: Arc<dyn VolumeEventHandler<VolumeRemovedEvent>>) {
-        self.removed.lock().unwrap().push(handler);
+        self.removed.register(handler);
     }
 
     /// 注册 `VolumeMoved` 处理方；同一类型可注册多个，按注册顺序执行。
     ///
     /// 卷域改绑处理方（写 `volume` 行的一方）必须第一个注册。
     pub(super) fn on_volume_moved(&self, handler: Arc<dyn VolumeEventHandler<VolumeMovedEvent>>) {
-        self.moved.lock().unwrap().push(handler);
+        self.moved.register(handler);
     }
 
     /// 注册 `VolumeRenamed` 处理方；同一类型可注册多个，按注册顺序执行。
     ///
     /// 卷域改绑处理方（写 `volume` 行的一方）必须第一个注册。
     pub(super) fn on_volume_renamed(&self, handler: Arc<dyn VolumeEventHandler<VolumeRenamedEvent>>) {
-        self.renamed.lock().unwrap().push(handler);
+        self.renamed.register(handler);
     }
 
     /// 注册 `VolumeContentChanged` 处理方；同一类型可注册多个，按注册顺序执行。
@@ -242,14 +284,14 @@ impl VolumeEventManager {
         &self,
         handler: Arc<dyn VolumeEventHandler<VolumeContentChangedEvent>>,
     ) {
-        self.content_changed.lock().unwrap().push(handler);
+        self.content_changed.register(handler);
     }
 
     /// 注册 `VolumeReset` 处理方；同一类型可注册多个，按注册顺序执行。
     ///
     /// 卷域处理方（清索引 / 清缩略图目录）必须第一个注册；各处理方都是「清空本域数据」语义。
     pub(super) fn on_volume_reset(&self, handler: Arc<dyn VolumeEventHandler<VolumeResetEvent>>) {
-        self.reset.lock().unwrap().push(handler);
+        self.reset.register(handler);
     }
 
     /// 在事务内批量分发（内部，经 [`Self::push`] 调用）：把全部事件按类型分批
@@ -268,7 +310,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeAddedEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.added.lock().unwrap().clone();
+            let handlers = self.added.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -276,7 +318,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeRemovedEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.removed.lock().unwrap().clone();
+            let handlers = self.removed.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -284,7 +326,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeMovedEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.moved.lock().unwrap().clone();
+            let handlers = self.moved.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -292,7 +334,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeRenamedEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.renamed.lock().unwrap().clone();
+            let handlers = self.renamed.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -300,7 +342,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeContentChangedEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.content_changed.lock().unwrap().clone();
+            let handlers = self.content_changed.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -308,7 +350,7 @@ impl VolumeEventManager {
 
         let batch: Vec<VolumeResetEvent> = collect(events);
         if !batch.is_empty() {
-            let handlers = self.reset.lock().unwrap().clone();
+            let handlers = self.reset.snapshot();
             for handler in &handlers {
                 handler.handle(&mut ctx, &batch).await?;
             }
@@ -380,14 +422,12 @@ impl VolumeEventManager {
     /// 某事件类型已注册的处理方名（按注册序）。
     pub fn handler_names(&self, event_type: VolumeEventType) -> Vec<&'static str> {
         match event_type {
-            VolumeEventType::VolumeAdded => names_of(&self.added.lock().unwrap()),
-            VolumeEventType::VolumeRemoved => names_of(&self.removed.lock().unwrap()),
-            VolumeEventType::VolumeMoved => names_of(&self.moved.lock().unwrap()),
-            VolumeEventType::VolumeRenamed => names_of(&self.renamed.lock().unwrap()),
-            VolumeEventType::VolumeContentChanged => {
-                names_of(&self.content_changed.lock().unwrap())
-            }
-            VolumeEventType::VolumeReset => names_of(&self.reset.lock().unwrap()),
+            VolumeEventType::VolumeAdded => self.added.names(),
+            VolumeEventType::VolumeRemoved => self.removed.names(),
+            VolumeEventType::VolumeMoved => self.moved.names(),
+            VolumeEventType::VolumeRenamed => self.renamed.names(),
+            VolumeEventType::VolumeContentChanged => self.content_changed.names(),
+            VolumeEventType::VolumeReset => self.reset.names(),
         }
     }
 }
