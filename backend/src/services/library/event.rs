@@ -150,27 +150,18 @@ struct DispatchOutcome {
     added_ids: Vec<Option<i64>>,
 }
 
-/// 某类事件的处理方池：内部持锁的共享处理方列表。
+/// 某类事件的处理方池：持有互斥的处理方列表。
 ///
 /// 锁归池自身所有，注册、快照与名单只经池方法访问，外部无法直接持锁。
-/// 克隆共享同一底池：任一克隆上注册的处理方，其余克隆的 [`Self::snapshot`] 与 [`Self::names`]
-/// 均可见，顺序为注册序。
+/// 池自身不克隆，共享由管理器整体经 `Arc` 共享承载；列表顺序为注册序。
 struct HandlerPool<E: 'static> {
-    handlers: Arc<Mutex<Vec<Arc<dyn VolumeEventHandler<E>>>>>,
-}
-
-impl<E: 'static> Clone for HandlerPool<E> {
-    fn clone(&self) -> Self {
-        Self {
-            handlers: self.handlers.clone(),
-        }
-    }
+    handlers: Mutex<Vec<Arc<dyn VolumeEventHandler<E>>>>,
 }
 
 impl<E: 'static> HandlerPool<E> {
     fn new() -> Self {
         Self {
-            handlers: Arc::new(Mutex::new(Vec::new())),
+            handlers: Mutex::new(Vec::new()),
         }
     }
 
@@ -196,7 +187,6 @@ impl<E: 'static> HandlerPool<E> {
 ///
 /// 对外只暴露两件事：注册处理方与发布事件（[`Self::push`]）——事务、分发、提交、
 /// 逐事件日志与延迟任务全在 push 内部完成，调用方不接触事务与延迟任务。
-#[derive(Clone)]
 pub(super) struct VolumeEventManager {
     pool: SqlitePool,
     added: HandlerPool<VolumeAddedEvent>,
@@ -680,17 +670,17 @@ mod handler_registry {
     }
 
     /// 惰性连接池：只构造池对象，不建立连接、不打开数据库。
-    fn manager() -> VolumeEventManager {
+    fn manager() -> Arc<VolumeEventManager> {
         let pool = SqlitePool::connect_lazy("sqlite::memory:").expect("惰性连接池");
-        VolumeEventManager::new(pool)
+        Arc::new(VolumeEventManager::new(pool))
     }
 
-    /// 克隆与原始实例共享同一份注册表：在克隆上注册的处理方原始实例可见，反之亦然，
-    /// 且注册顺序在两个实例上一致。
+    /// 共享同一管理器的 `Arc` 克隆共享同一份注册表：在克隆上注册的处理方原始实例可见，
+    /// 反之亦然，且注册顺序在两个实例上一致。
     #[tokio::test]
     async fn clones_share_registered_handlers() {
         let manager = manager();
-        let clone = manager.clone();
+        let clone = Arc::clone(&manager);
 
         clone.on_volume_removed(Arc::new(NamedHandler("path 标签重算")));
         assert_eq!(
