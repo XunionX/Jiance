@@ -291,9 +291,9 @@ impl VolumeService {
         tokio::spawn(async move {
             // 每轮循环读取当前清扫间隔与句柄 TTL，运行中的循环随配置更新改变节奏与过期口径
             loop {
-                let settings = this.settings.snapshot();
-                settings.validate().expect("卷 IO 设置校验失败");
-                let (interval, ttl) = (settings.io_sweep_interval, settings.io_handle_ttl);
+                this.settings.validate().expect("卷 IO 设置校验失败");
+                let interval = this.settings.io_sweep_interval();
+                let ttl = this.settings.io_handle_ttl();
                 tokio::time::sleep(interval).await;
 
                 let removed = this.readers.sweep_expired(Instant::now(), ttl);
@@ -955,8 +955,10 @@ impl VolumeService {
     /// 单张按需路径每次生成都取当前值；批量任务在任务开始时调用一次、整批复用，使同批产物
     /// 参数一致且可追溯——批内不随热更新变化，新值在下一批生效。
     fn thumbnail_snapshot(&self) -> (u32, u8) {
-        let settings = self.settings.snapshot();
-        (settings.thumbnail_max_edge, settings.thumbnail_jpeg_quality)
+        (
+            self.settings.thumbnail_max_edge(),
+            self.settings.thumbnail_jpeg_quality(),
+        )
     }
 
     /// 生成（或返回已缓存的）单页缩略图，采用显式传入的参数。
@@ -1232,11 +1234,10 @@ impl VolumeService {
     }
 
     pub fn io_cache_stats(&self) -> IOCacheStats {
-        let settings = self.settings.snapshot();
         IOCacheStats {
             open_handles: self.readers.len(),
-            handle_ttl_secs: settings.io_handle_ttl.as_secs(),
-            sweep_interval_secs: settings.io_sweep_interval.as_secs(),
+            handle_ttl_secs: self.settings.io_handle_ttl().as_secs(),
+            sweep_interval_secs: self.settings.io_sweep_interval().as_secs(),
         }
     }
 }
