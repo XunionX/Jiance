@@ -94,14 +94,13 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 压缩包缓存配置句柄：共享配置锁与全部配置字段归本类型所有。
 ///
-/// 克隆共享同一份配置；快照在锁内克隆，调用方持有期间不受后续配置更新影响。
+/// 配置锁由本类型自身持有，字段经访问器读写；克隆共享同一份配置。
 #[derive(Clone)]
 pub(super) struct CacheConfig {
     inner: Arc<Mutex<CacheConfigData>>,
 }
 
-/// 缓存配置数据快照：缓存目录、读取阈值与容量上限。
-#[derive(Clone)]
+/// 缓存配置数据：缓存目录、读取阈值与容量上限。
 struct CacheConfigData {
     cache_dir: String,
     threshold: u64,
@@ -121,8 +120,16 @@ impl Default for CacheConfig {
 }
 
 impl CacheConfig {
-    fn snapshot(&self) -> CacheConfigData {
-        self.inner.lock().unwrap().clone()
+    fn cache_dir(&self) -> String {
+        self.inner.lock().unwrap().cache_dir.clone()
+    }
+
+    fn threshold(&self) -> u64 {
+        self.inner.lock().unwrap().threshold
+    }
+
+    fn capacity(&self) -> u64 {
+        self.inner.lock().unwrap().capacity
     }
 
     fn set_cache_dir(&self, cache_dir: String) {
@@ -273,22 +280,24 @@ impl CompressionCacheService {
         if volume.source_kind == VolumeKind::Folder {
             return CacheDecision::ReadOriginal;
         }
-        let config = self.config.snapshot();
-        if config.cache_dir.is_empty() {
+        if self.config.cache_dir().is_empty() {
             return CacheDecision::ReadOriginal;
         }
-        let threshold = config.threshold;
+        let threshold = self.config.threshold();
         let size_bytes = std::fs::metadata(&volume.source_path).map(|m| m.len()).unwrap_or(0);
         if size_bytes < threshold {
             return CacheDecision::ReadOriginal;
         }
-        match self.state.entry(volume.id) {
-            Some(entry) if !entry.current_dir.is_empty() && Path::new(&entry.current_dir).is_dir() => {
+        if let Some(current_dir) = self.state.current_dir(volume.id) {
+            if !current_dir.is_empty() && Path::new(&current_dir).is_dir() {
                 self.state.touch(volume.id);
-                CacheDecision::UseCache(PathBuf::from(entry.current_dir))
+                return CacheDecision::UseCache(PathBuf::from(current_dir));
             }
-            _ if volume.indexed != 0 => CacheDecision::StartTask,
-            _ => CacheDecision::ReadOriginal,
+        }
+        if volume.indexed != 0 {
+            CacheDecision::StartTask
+        } else {
+            CacheDecision::ReadOriginal
         }
     }
 
@@ -304,9 +313,8 @@ impl CompressionCacheService {
     /// 全程持有异步创建锁，避免并发请求创建两个任务；缓存目录为空（功能停用）时返回错误。
     /// 启动后不查询、不等待任务执行结束。
     pub async fn start_decompression(&self, volume: &Volume) -> Result<String, TaskErrorInfo> {
-        let config = self.config.snapshot();
-        let cache_dir = config.cache_dir;
-        let capacity = config.capacity;
+        let cache_dir = self.config.cache_dir();
+        let capacity = self.config.capacity();
         if cache_dir.is_empty() {
             return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
         }
@@ -388,7 +396,7 @@ impl CompressionCacheService {
     /// 写缓存账目、缓存未启用与停止不置位。
     /// 设计见 `docs/大型压缩包图片缓存.md`。
     pub(crate) async fn decompress(&self, volume: &Volume, task: &TaskHandle, signal: StopSignal) -> Result<(), TaskErrorInfo> {
-        let cache_root = self.config.snapshot().cache_dir;
+        let cache_root = self.config.cache_dir();
         if cache_root.is_empty() {
             return Err(TaskErrorInfo::internal("压缩包缓存未启用"));
         }
@@ -501,7 +509,7 @@ impl CompressionCacheService {
     /// 其他卷，直到账目总大小加上 `size_bytes` 不超过容量上限。每个被淘汰卷的正式目录、
     /// 账目行与内存账目一并清除；单卷清理失败只记日志，不中断淘汰。当前卷不作为淘汰候选。
     async fn ensure_capacity(&self, volume_id: i64, size_bytes: u64) -> Result<(), String> {
-        let capacity = self.config.snapshot().capacity;
+        let capacity = self.config.capacity();
         if size_bytes > capacity {
             return Err(format!("压缩包解压后总大小 {size_bytes} 字节超过缓存容量上限 {capacity} 字节"));
         }
@@ -528,12 +536,12 @@ impl CompressionCacheService {
         for &id in ids {
             let state = self.state.clone();
             let sync_db = self.sync_db.clone();
-            let cache_dir = self.config.snapshot().cache_dir;
+            let cache_dir = self.config.cache_dir();
             let result = tokio::task::spawn_blocking(move || {
                 let mut directories = Vec::new();
-                if let Some(entry) = state.entry(id) {
-                    if !entry.current_dir.is_empty() {
-                        directories.push(PathBuf::from(entry.current_dir));
+                if let Some(current_dir) = state.current_dir(id) {
+                    if !current_dir.is_empty() {
+                        directories.push(PathBuf::from(current_dir));
                     }
                 }
                 if !cache_dir.is_empty() {
@@ -617,7 +625,7 @@ impl CompressionCacheService {
     }
 
     fn update_cache_dir(&self, cache_dir: String) -> Result<(), String> {
-        let current = self.config.snapshot().cache_dir;
+        let current = self.config.cache_dir();
         let should_migrate = current != cache_dir && !cache_dir.is_empty();
         if should_migrate {
             // 同步数据库写不在配置锁内执行：数据库失败时不更新内存配置

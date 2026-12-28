@@ -98,24 +98,15 @@ impl CompressionCacheStateStore {
         })
     }
 
-    /// 同步读取指定卷的缓存账目行，包含持久化目录位置。
+    /// 同步读取指定卷的当前缓存目录。
     ///
-    /// 在本存储持有的同步连接上执行查询，只读数据库，不改变内存账目；
-    /// 无该卷记录或查询失败时返回 `None`，查询失败另记警告。
-    pub(super) fn entry(&self, volume_id: i64) -> Option<CacheStateEntry> {
+    /// 在本存储持有的同步连接上只查询 `current_dir` 字段，只读数据库，
+    /// 不改变内存账目，也不访问缓存目录；无该卷记录或查询失败时返回 `None`，查询失败另记警告。
+    pub(super) fn current_dir(&self, volume_id: i64) -> Option<String> {
         let rows = match self.sync_db.query_sync(
-            "SELECT volume_id, size_bytes, last_used_at, current_dir, target_dir \
-             FROM compression_cache_state WHERE volume_id = ?",
+            "SELECT current_dir FROM compression_cache_state WHERE volume_id = ?",
             &[&volume_id],
-            |row| {
-                Ok(CacheStateEntry {
-                    volume_id: row.get(0)?,
-                    size_bytes: row.get(1)?,
-                    last_used_at: row.get(2)?,
-                    current_dir: row.get(3)?,
-                    target_dir: row.get(4)?,
-                })
-            },
+            |row| row.get(0),
         ) {
             Ok(rows) => rows,
             Err(err) => {
