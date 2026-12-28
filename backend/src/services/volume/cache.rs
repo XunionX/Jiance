@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
 
@@ -128,6 +129,76 @@ impl PageCache {
             max_entries: self.max_entries,
             max_bytes: self.max_bytes,
         }
+    }
+}
+
+/// 页缓存共享句柄：外部只经语义方法读写页缓存，锁不外露。
+///
+/// 状态所有者：句柄自身持有共享页缓存锁。除 `remove_volumes` 外锁毒化沿用 `unwrap`。
+#[derive(Clone)]
+pub(super) struct PageCacheHandle {
+    cache: Arc<Mutex<PageCache>>,
+}
+
+impl PageCacheHandle {
+    pub(super) fn new(cache: PageCache) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(cache)),
+        }
+    }
+
+    /// 单页查询；命中时由 `PageCache::get` 刷新该页的 LRU 位置。
+    pub(super) fn cached_page(&self, key: (i64, usize)) -> Option<PageCacheEntry> {
+        self.cache.lock().unwrap().get(&key)
+    }
+
+    /// 整段查询：按 `start..=end` 顺序逐页查询，任一页缺失立即返回 `None`（不返回部分结果）；
+    /// 全部命中返回按页号升序的 `(页号, 条目)` 列表。
+    ///
+    /// 未命中前已查到的页在 `PageCache::get` 中产生的 LRU 位置变化与逐页查询一致。
+    pub(super) fn cached_range(
+        &self,
+        volume_id: i64,
+        start: usize,
+        end: usize,
+    ) -> Option<Vec<(usize, PageCacheEntry)>> {
+        let mut cache = self.cache.lock().unwrap();
+        let mut entries = Vec::with_capacity(end - start + 1);
+        for page in start..=end {
+            let entry = cache.get(&(volume_id, page))?;
+            entries.push((page, entry));
+        }
+        Some(entries)
+    }
+
+    pub(super) fn put_page(&self, key: (i64, usize), entry: PageCacheEntry) {
+        self.cache.lock().unwrap().put(key, entry);
+    }
+
+    /// 在一次加锁内按传入顺序写入同一卷的多个页条目。
+    pub(super) fn put_pages(&self, volume_id: i64, pages: Vec<(usize, PageCacheEntry)>) {
+        let mut cache = self.cache.lock().unwrap();
+        for (page, entry) in pages {
+            cache.put((volume_id, page), entry);
+        }
+    }
+
+    /// 按卷 id 批量移除页缓存条目；锁毒化时静默 no-op，清理路径不因锁毒化中断。
+    pub(super) fn remove_volumes(&self, ids: &[i64]) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove_volumes(ids);
+        }
+    }
+
+    /// 同步应用容量上限：先条目上限、后内存上限。
+    pub(super) fn apply_limits(&self, max_entries: usize, max_bytes: u64) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.apply_max_entries(max_entries);
+        cache.apply_max_bytes(max_bytes);
+    }
+
+    pub(super) fn stats(&self) -> PageCacheStats {
+        self.cache.lock().unwrap().stats()
     }
 }
 
@@ -263,6 +334,43 @@ mod apply_max_entries {
         }
         assert_eq!(c.stats().max_entries, 5);
         assert_eq!(c.stats().entries, 5, "扩大上限后可容纳更多条目");
+    }
+}
+
+#[cfg(test)]
+mod cached_range {
+    use super::fixtures::entry;
+    use super::*;
+
+    #[test]
+    fn returns_entries_in_ascending_page_order_when_whole_range_hits() {
+        let handle = PageCacheHandle::new(PageCache::new(10, 10_000));
+        handle.put_pages(1, vec![(0, entry(100)), (1, entry(200)), (2, entry(300))]);
+
+        let entries = handle.cached_range(1, 0, 2).expect("整段命中应返回条目");
+
+        let pages: Vec<(usize, usize)> = entries
+            .iter()
+            .map(|(page, cached)| (*page, cached.bytes.len()))
+            .collect();
+        assert_eq!(pages, vec![(0, 100), (1, 200), (2, 300)]);
+    }
+
+    #[test]
+    fn returns_none_when_any_page_in_range_misses() {
+        let handle = PageCacheHandle::new(PageCache::new(10, 10_000));
+        handle.put_pages(1, vec![(0, entry(100)), (2, entry(300))]);
+
+        assert!(
+            handle.cached_range(1, 0, 2).is_none(),
+            "区间内任一页缺失时整段未命中，不返回部分结果"
+        );
+    }
+
+    #[test]
+    fn returns_none_when_volume_not_cached() {
+        let handle = PageCacheHandle::new(PageCache::new(10, 10_000));
+        assert!(handle.cached_range(1, 0, 0).is_none());
     }
 }
 
