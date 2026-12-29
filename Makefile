@@ -323,8 +323,8 @@ agent-commit:
 #     远端分支存在则 git push origin --delete，不存在（退出码 2，GitHub 合并后已自动删除）则跳过；
 #     git worktree remove --force 移除 ws；git branch -d/-D 删除本地分支；
 #     MSG_FILE 非空且文件存在时顺带删除该临时文件；输出清理摘要，exit 0。
-#   建 PR 阶段（OPEN / NONE；校验 MSG_FILE 非空、存在、非空；MSG_FILE 仅用于 NONE 创建 PR 的标题/正文）:
-#     MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后用于 PR 标题/正文与临时文件删除（修复相对路径解析错位）。
+#   建 PR 阶段（OPEN / NONE；校验 MSG_FILE 非空、存在、非空）:
+#     MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后用于 PR 标题/正文（修复相对路径解析错位）。
 #   分支A（ws 内合并主干进行中，ws 内存在 MERGE_HEAD，且已无未解决冲突）:
 #     校验 git -C ws ls-files -u；仍有未解决冲突 → 报错列出冲突文件并 exit 1（状态保留）；
 #     已解决 → git -C ws commit -m "merge: main" 完成 ws 内合并提交
@@ -334,11 +334,10 @@ agent-commit:
 #     将远端主干合并进 task 分支；成功 → 落入推送步骤；
 #     冲突 → ws 内 MERGE_HEAD 状态自然保留，报错列出冲突文件，exit 1（不清理，ws/分支保留）。
 #   推送步骤（两分支共用，顺序落入）:
-#     git -C ws push -u origin task/$(NAME)（保留任务分支既有提交，不做 squash 提交与历史改写，不使用 --force，非 fast-forward 即失败退出）。
-#   PR: OPEN → 不重复创建，输出已有 PR URL；NONE → 以 MSG 首行为标题、其余行为正文（--body-file 临时文件）
-#       执行 gh pr create --base main --head task/$(NAME)。
-#   成功: PR 创建/更新后删除 MSG 临时文件（失败保留现场），输出 `PR 已更新/PR 已创建（task/$(NAME) 提交已推送）` 与 PR URL，
-#         并提示到 GitHub 用 Squash and merge 合并、合并完成后在 /ws-merge 确认以继续清理。
+#     git -C ws push -u origin task/$(NAME)（失败报错退出）。
+#   PR: OPEN → 用 MSG 首行为标题、其余行为正文（--body-file 临时文件）执行 gh pr edit 更新已有 PR，不重复创建；NONE → 以 MSG 首行为标题、其余行为正文（--body-file 临时文件）执行 gh pr create --base main --head task/$(NAME)。
+#   成功: PR 创建/更新后删除 MSG 临时文件（失败保留现场），输出 PR URL 并提示到 GitHub 用 Squash and merge 合并、
+#         合并完成后在 /ws-merge 确认以继续清理。
 #   建 PR 阶段不更新本地 main、不移除 worktree、不删除分支。
 agent-ws-merge:
 	@bash -c '\
@@ -485,16 +484,22 @@ agent-ws-merge:
 		echo "错误: 推送远端任务分支 task/$(NAME) 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 		exit 1; \
 	fi; \
+	PR_TITLE=$$(head -n 1 "$(MSG_ABS)" | sed "s/\r$$//"); \
+	PR_BODY_FILE="/tmp/opencode/pr-body-$(NAME)-$$$$.txt"; \
+	if ! tail -n +2 "$(MSG_ABS)" > "$$PR_BODY_FILE"; then \
+		echo "错误: 写入 PR 正文临时文件失败: $$PR_BODY_FILE（MSG 已保留: $(MSG_ABS)）" >&2; \
+		exit 1; \
+	fi; \
 	if [ "$$PR_STATE" = "OPEN" ]; then \
+		if ! gh pr edit "$$PR_URL" --title "$$PR_TITLE" --body-file "$$PR_BODY_FILE"; then \
+			echo "错误: 更新 PR 标题/正文失败（MSG 已保留: $(MSG_ABS)）" >&2; \
+			rm -f "$$PR_BODY_FILE"; \
+			exit 1; \
+		fi; \
+		rm -f "$$PR_BODY_FILE"; \
 		rm -f "$(MSG_ABS)"; \
 		echo "PR 已更新（task/$(NAME) 提交已推送）: $$PR_URL"; \
 	else \
-		PR_TITLE=$$(head -n 1 "$(MSG_ABS)" | sed "s/\r$$//"); \
-		PR_BODY_FILE="/tmp/opencode/pr-body-$(NAME)-$$$$.txt"; \
-		if ! tail -n +2 "$(MSG_ABS)" > "$$PR_BODY_FILE"; then \
-			echo "错误: 写入 PR 正文临时文件失败: $$PR_BODY_FILE（MSG 已保留: $(MSG_ABS)）" >&2; \
-			exit 1; \
-		fi; \
 		if ! PR_OUT=$$(gh pr create --base main --head "task/$(NAME)" --title "$$PR_TITLE" --body-file "$$PR_BODY_FILE"); then \
 			echo "错误: 创建 PR 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 			rm -f "$$PR_BODY_FILE"; \

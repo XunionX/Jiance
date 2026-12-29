@@ -53,7 +53,7 @@ permissions:
 
 ## MSG 文件传递规范（merge）
 
-MSG 经 make 命令传递的唯一方式是**文件传递**：临时文件路径 `/tmp/opencode/msg-<时间戳>.txt`（绝对路径，统一落在 `/tmp/opencode/` 下；NAME 是 merge / clean 的命令参数，不参与文件名），其中 `<时间戳>` **固定通过执行 `date +%Y%m%d%H%M%S%N` 获得**（纳秒级，足以避免多次执行重名；bash 白名单已放行 `date`），不做任何其他发挥。流程顺序固定：先执行 `date +%Y%m%d%H%M%S%N` 取得时间戳 → 以 Write 工具将 MSG 全文逐字落盘至 `/tmp/opencode/msg-<时间戳>.txt`（内容必须逐字等于 prompt 给定的 MSG）→ 在主工作区执行 `make agent-ws-merge NAME=<NAME> MSG_FILE=/tmp/opencode/msg-<时间戳>.txt`（传**绝对路径**）——merge 配方将 MSG_FILE 经 `abspath` 绝对化后用于 `gh pr create` 的标题/正文（NONE 建 PR 用，首行为标题、其余行为正文），文件内容含换行、引号或任意字符均安全，全程不经任何 shell/make 插值。临时文件由 make 配方在 PR 创建/更新成功后 `rm -f` 删除（失败时保留现场），无需你执行任何删除动作。清理阶段（用户确认已合并后再次执行 `make agent-ws-merge NAME=<NAME>`）不传 MSG、不执行 date、不写临时文件；若因 PR 此前已合并使首次调用直接进入清理，配方会顺带删除 MSG 临时文件。clean 不涉及 MSG 与临时文件。Write 仅限 `/tmp/opencode/msg-*` 路径，其余任何文件一律不可写（权限层强制）。
+MSG 经 make 命令传递的唯一方式是**文件传递**：临时文件路径 `/tmp/opencode/msg-<时间戳>.txt`（绝对路径，统一落在 `/tmp/opencode/` 下；NAME 是 merge / clean 的命令参数，不参与文件名），其中 `<时间戳>` **固定通过执行 `date +%Y%m%d%H%M%S%N` 获得**（纳秒级，足以避免多次执行重名；bash 白名单已放行 `date`），不做任何其他发挥。流程顺序固定：先执行 `date +%Y%m%d%H%M%S%N` 取得时间戳 → 以 Write 工具将 MSG 全文逐字落盘至 `/tmp/opencode/msg-<时间戳>.txt`（内容必须逐字等于 prompt 给定的 MSG）→ 在主工作区执行 `make agent-ws-merge NAME=<NAME> MSG_FILE=/tmp/opencode/msg-<时间戳>.txt`（传**绝对路径**）——merge 配方将 MSG_FILE 经 `abspath` 绝对化后用于 `gh pr create / gh pr edit` 的标题/正文（以 MSG 首行作标题、其余行作正文），文件内容含换行、引号或任意字符均安全，全程不经任何 shell/make 插值。临时文件由 make 配方在 PR 创建/更新成功后 `rm -f` 删除（失败时保留现场），无需你执行任何删除动作。清理阶段（用户确认已合并后再次执行 `make agent-ws-merge NAME=<NAME>`）不传 MSG、不执行 date、不写临时文件；若因 PR 此前已合并使首次调用直接进入清理，配方会顺带删除 MSG 临时文件。clean 不涉及 MSG 与临时文件。Write 仅限 `/tmp/opencode/msg-*` 路径，其余任何文件一律不可写（权限层强制）。
 
 ## 回报契约
 
@@ -67,7 +67,7 @@ MSG 经 make 命令传递的唯一方式是**文件传递**：临时文件路径
 
 1. MSG 全文原文由命令执行者在 prompt 中明确给定，禁止自行撰写、重写、重新概括或重新结构化；对 MSG 有异议（如疑似违反 skill commit-message 格式）只能在回报中附注提醒，不得擅自更改后操作
 2. 按「MSG 文件传递规范」先执行 `date +%Y%m%d%H%M%S%N` 取时间戳，再将 MSG 全文原样落盘至 `/tmp/opencode/msg-<时间戳>.txt`
-3. 在主工作区执行：`make agent-ws-merge NAME=<NAME> MSG_FILE=/tmp/opencode/msg-<时间戳>.txt`（make 自身会校验分支存在、gh 可用且已登录，并按 PR 状态分流：NONE/OPEN 走建 PR 阶段——校验 MSG_FILE 为非空文件、有新提交、ws 干净，fetch origin/main 后在 ws 内合并 origin/main、push 推送远端 task/<NAME> 分支（不 squash、不 force 改写历史），NONE 创建 GitHub PR、OPEN 不重复创建而直接输出已有 PR URL；MERGED 直接走清理阶段；CLOSED 报错）
+3. 在主工作区执行：`make agent-ws-merge NAME=<NAME> MSG_FILE=/tmp/opencode/msg-<时间戳>.txt`（make 自身会校验分支存在、gh 可用且已登录，并按 PR 状态分流：NONE/OPEN 走建 PR 阶段——校验 MSG_FILE 为非空文件、有新提交、ws 干净，fetch origin/main 后在 ws 内合并 origin/main、push 推送远端 task/<NAME> 分支，NONE 创建 GitHub PR、OPEN 用 MSG 更新已有 PR 的标题/正文（不重复创建）；MERGED 直接走清理阶段；CLOSED 报错）
 4. **合并确认（在本 sub-agent 内弹 `question`）**：
    - 若步骤 3 输出为 PR 已创建 / PR 已更新：向用户展示 PR 链接，并使用 `question` 工具询问「PR 是否已在 GitHub 完成合并（Squash and merge）？」（选项至少包含「已合并完成」与「暂未合并」）：
      - 选「已合并完成」→ 在主工作区执行 `make agent-ws-merge NAME=<NAME>`（不传 MSG；make 检测 PR 已 MERGED 后自动清理：必要时切回 main、pull 同步 origin/main、删除远端分支（已自动删除则跳过）、移除 worktree、删除本地分支）→ 按「回报契约 · merge 成功」原样回报清理输出。
