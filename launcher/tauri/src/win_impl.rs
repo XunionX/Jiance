@@ -1,17 +1,21 @@
 // Copyright 2026 Arayuz
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Windows 运行时实现：tauri 壳 + 后端子进程启动 + 自定义 URI 协议处理器 + 音量
-//! 转轮 LL 钩子拦截。仅 Windows 编译（main 平台门控）；平台无关纯逻辑见
-//! [`crate::storage`]（存储接管）与 [`crate::logging`]（日志装配）。
+//! Windows 运行时实现：tauri 壳 + 后端子进程启动（优先复用同数据目录已有实例）+
+//! 自定义 URI 协议处理器 + 音量转轮 LL 钩子拦截。仅 Windows 编译（main 平台门控）；
+//! 平台无关纯逻辑见 [`crate::storage`]（存储接管）、[`crate::logging`]（日志装配）与
+//! [`crate::instance`]（实例发现）。
 //!
 //! 能力：
 //! - 单 exe 交付：后端 exe 编译期内嵌，运行时解包临时目录并以 `--host 127.0.0.1
 //!   --port <随机> --data-dir <壳计算默认数据目录>` 启动；系统运行时依赖仅 WebView2
 //!   Runtime 与 UCRT
+//! - 启动复用：启动前经实例发现查询同数据目录已有后端实例，命中则复用其回环端口、
+//!   不拉起内嵌后端（见 `docs/桌面特殊功能.md`）
 //! - 自定义 URI 协议（scheme [`SCHEME`]）处理器：`/api` 出站转发后端、存储快照落盘、
 //!   其余路径以内嵌前端资源 + 存储接管脚本做 SPA 回退；壳零监听
-//! - 进程布局：宿主 / 后端子进程 / hook-helper 辅助子进程；窗口销毁时一并清理
+//! - 进程布局：宿主 / 后端子进程 / hook-helper 辅助子进程；窗口销毁时清理壳自己拉起
+//!   的后端子进程与钩子辅助子进程（复用的已有后端实例不清理）
 //! - 数据目录：壳为唯一事实来源（spawn 时显式 `--data-dir`），失败显式报错退出
 //! - 音量转轮 LL 钩子拦截：窗口激活时消费音量键并翻页（系统音量不变），失焦放行
 //!
@@ -163,6 +167,55 @@ fn free_port() -> u16 {
         }
     }
     0
+}
+
+/// 实例发现查询的应答收集窗口。
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// 向回环广播地址发送实例发现查询包，返回收集窗口内解析成功的应答列表。
+///
+/// 绑定 / 开广播 / 发送任一失败返回空列表（按无已有实例处理，不 panic）；
+/// 单条应答解析失败跳过。
+fn query_instance_answers() -> Vec<crate::instance::InstanceAnswer> {
+    let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    if socket.set_broadcast(true).is_err() {
+        return Vec::new();
+    }
+    let target = (
+        std::net::Ipv4Addr::new(127, 255, 255, 255),
+        crate::instance::DISCOVERY_PORT,
+    );
+    if socket
+        .send_to(crate::instance::DISCOVERY_QUERY.as_bytes(), target)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
+    let mut answers = Vec::new();
+    let mut buffer = [0u8; 2048];
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        if socket.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((len, _)) => {
+                if let Some(answer) = std::str::from_utf8(&buffer[..len])
+                    .ok()
+                    .and_then(crate::instance::parse_answer)
+                {
+                    answers.push(answer);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    answers
 }
 
 /// 把编译期内嵌的后端 exe（纯 API）解包到临时目录并启动，返回（随机端口, 子进程）。
@@ -431,7 +484,29 @@ pub fn run() {
         crate::storage::storage_dir(&data_dir).display()
     );
 
-    let (backend_port, backend_child) = spawn_backend(&data_dir);
+    // 启动前经实例发现查询同数据目录已有后端实例：命中则复用其回环端口、不拉起
+    // 内嵌后端；未命中 / 无应答 / 解析失败走既有拉起流程。
+    let own_data_dir = std::fs::canonicalize(&data_dir)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    let reused_port = own_data_dir.as_deref().and_then(|own| {
+        query_instance_answers().into_iter().find_map(|answer| {
+            if answer.data_dir != own {
+                return None;
+            }
+            crate::instance::loopback_port(&answer.addresses)
+        })
+    });
+    let (backend_port, backend_child) = match reused_port {
+        Some(port) => {
+            info!("复用已有后端实例 127.0.0.1:{port}");
+            (port, None)
+        }
+        None => {
+            let (port, child) = spawn_backend(&data_dir);
+            (port, Some(child))
+        }
+    };
 
     // 协议处理器状态：闭包 move 持有，全程无监听 socket
     let shell_state = Arc::new(ShellState::new(
@@ -459,7 +534,7 @@ pub fn run() {
                 .spawn()
                 .ok();
             app.manage(Mutex::new(Some(ChildProcesses {
-                backend: Some(backend_child),
+                backend: backend_child,
                 helper,
             })));
 

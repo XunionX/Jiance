@@ -7,6 +7,7 @@ pub mod browse;
 pub mod dict;
 pub mod fs;
 pub mod http;
+pub mod instance;
 pub mod model_usage;
 pub mod path;
 pub mod settings;

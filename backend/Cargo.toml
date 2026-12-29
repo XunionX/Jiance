@@ -79,6 +79,21 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = [
 # 关默认特性避开进度条（indicatif/termios）；`onig` 是 tokenizer.json 内 regex 预切分所需的
 # 正则后端（默认后端，Qwen2 预切分依赖 regex 模式）。
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+# 实例发现 UDP 监听：地址复用等 socket 选项与地址转换（platform，跨平台实现）
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+# 本机 IPv4 地址枚举（getifaddrs）
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# 本机 IPv4 地址枚举（GetAdaptersAddresses）与 Win32 网络类型
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [dev-dependencies]
 # 测试替身：为识别 / 翻译的引擎与执行提供器、卷 IO 句柄等 trait 自动生成 mock
