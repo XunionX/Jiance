@@ -54,7 +54,7 @@ e2e 规则唯一来源：项目 skill `e2e`（落点、命名、运行门禁、�
 
 ### 3.1 提交/合并
 
-- ❌ **ws / PM 流程内禁止 agent 直接 git commit / merge / clean** — agent 不得直接 git commit；提交只能经 committer 执行。在 `.agent-workspaces/<任务名>/`（git worktree，分支 `task/<任务名>`）内，交付 / 清理只能由用户手动触发独立命令：`/ws-merge`（由 merger 完成：squash 提交并推送远端任务分支、创建/更新 GitHub PR，PR 建好后 merger 用 `question` 询问用户确认已合并，确认后在流程内继续清理：切回 main + pull 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree/本地分支/数据目录）、`/ws-clean`（放弃清理）；`/ws-commit` 用于非 PM 流程的普通提交。PM 流程内的自动提交由 PM 按 skill `task-commit` 的登记格式总结 MSG 全文原文、通过 Task 通知 committer 提交（后台执行，提交失败停止并汇报，不得调用 executor）。命令执行者从会话上文识别当前会话是否有任务工作区：有 → 传工作区给 committer 在 ws 内提交、merger 交付 / 清理；无 → 由 committer 在主工作区执行 `make agent-commit`（无 NAME）提交当前改动
+- ❌ **ws / PM 流程内禁止 agent 直接 git commit / merge / clean** — agent 不得直接 git commit；提交只能经 committer 执行。在 `.agent-workspaces/<任务名>/`（git worktree，分支 `task/<任务名>`）内，交付 / 清理只能由用户手动触发独立命令：`/ws-merge`（由 merger 完成：推送远端任务分支、创建/更新 GitHub PR，PR 建好后 merger 用 `question` 询问用户确认已合并，确认后在流程内继续清理：切回 main + pull 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree/本地分支/数据目录）、`/ws-clean`（放弃清理）；`/ws-commit` 用于非 PM 流程的普通提交。PM 流程内的自动提交由 PM 按 skill `task-commit` 的登记格式总结 MSG 全文原文、通过 Task 通知 committer 提交（后台执行，提交失败停止并汇报，不得调用 executor）。命令执行者从会话上文识别当前会话是否有任务工作区：有 → 传工作区给 committer 在 ws 内提交、merger 交付 / 清理；无 → 由 committer 在主工作区执行 `make agent-commit`（无 NAME）提交当前改动
 - ✅ **非 ws 直接开发（build 等在主工作区直接使用）**：用户明确要求提交当前修改时，可直接执行 `git add` + `git commit`（提交信息遵循项目 skill `commit-message` 的固定格式，规范见 `.opencode/skills/commit-message/SKILL.md`）；push 仍须用户明确要求
 
 ### 3.2 其他
@@ -232,7 +232,7 @@ ws 的端口按命名端口由 ws 名（`.agent-workspaces/<任务名>` 的 `<�
 
 #### 命名空间生命周期
 
-每个任务对应一个命名空间（git worktree + `task/<名>` 分支 + 端口 + 数据目录），标准流程：**创建**（主工作区执行 `agent-ws-create`，含复制 gitignored 工具 tools/，主工作区缺失则报错回滚）→ **开发**（ws 内 `agent-bootstrap` / `agent-dev` 等）→ **提交**（ws 内执行 agent-commit）→ **交付**（`/ws-merge` 由 merger 在主工作区执行 `agent-ws-merge`：squash 成单提交并推送远端 `task/<名>` 分支、创建/更新 GitHub PR；PR 建好后 merger 用 `question` 询问用户是否已在远端 Squash and merge 合并，确认后在同一流程内切回 main + pull 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree/本地分支/数据目录，命令执行者必要时将会话切回主工作区）；放弃任务可执行 `agent-ws-clean`（移除 worktree、分支与数据目录，不碰远端）。每个命名空间可在任意阶段单独清理或重置，不影响其他命名空间。
+每个任务对应一个命名空间（git worktree + `task/<名>` 分支 + 端口 + 数据目录），标准流程：**创建**（主工作区执行 `agent-ws-create`，含复制 gitignored 工具 tools/，主工作区缺失则报错回滚）→ **开发**（ws 内 `agent-bootstrap` / `agent-dev` 等）→ **提交**（ws 内执行 agent-commit）→ **交付**（`/ws-merge` 由 merger 在主工作区执行 `agent-ws-merge`：推送远端 `task/<名>` 分支、创建/更新 GitHub PR（保留既有提交，最终由 GitHub Squash and merge 合并）；PR 建好后 merger 用 `question` 询问用户是否已在远端 Squash and merge 合并，确认后在同一流程内切回 main + pull 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree/本地分支/数据目录，命令执行者必要时将会话切回主工作区）；放弃任务可执行 `agent-ws-clean`（移除 worktree、分支与数据目录，不碰远端）。每个命名空间可在任意阶段单独清理或重置，不影响其他命名空间。
 
 #### 环境隔离
 
@@ -250,11 +250,11 @@ ws 的端口按命名端口由 ws 名（`.agent-workspaces/<任务名>` 的 `<�
 |---|---|---|
 | `make agent-ws-create NAME=<名>` | 创建命名空间（worktree + 分支 + 复制 gitignored 工具 tools/，主工作区缺失则报错回滚） | PM agent（主工作区执行） |
 | `make agent-commit MSG_FILE=<信息文件路径>` | 提交当前目录全部改动（有工作区在 ws 内执行，无工作区在主工作区执行；无 NAME 参数）——PM 自动提交 / `/ws-ckpt`（登记格式见 skill `task-commit`）、`/ws-commit`（正式格式）使用 | committer agent（由命令执行者 / PM 通知） |
-| `make agent-ws-merge NAME=<名> [MSG_FILE=<信息文件路径>]` | 两阶段（按 PR 状态自动分流）：PR 未创建/OPEN 时 squash 提交并推送远端 `task` 分支、创建/更新 GitHub PR（需 MSG_FILE）；PR 已合并后切回 main + 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree / 本地分支 / 数据目录（主工作区执行） | merger agent（由命令执行者通知） |
+| `make agent-ws-merge NAME=<名> [MSG_FILE=<信息文件路径>]` | 两阶段（按 PR 状态自动分流）：PR 未创建/OPEN 时推送远端 `task` 分支、创建/更新 GitHub PR（需 MSG_FILE）；PR 已合并后切回 main + 同步 origin/main + 删除远端分支（已自动删则跳过）+ 清理 worktree / 本地分支 / 数据目录（主工作区执行） | merger agent（由命令执行者通知） |
 | `make agent-ws-clean NAME=<名>` | 清理命名空间（主工作区执行） | merger agent（由命令执行者通知） |
 | `make agent-ws-status` | 查看当前所有命名空间状态 | 任意 agent |
 
-commit / merge 的 MSG 经临时文件传递：统一写 `/tmp/opencode/msg-<时间戳>.txt`（不区分有工作区 / 没有工作区，NAME 不参与文件名；committer / merger 落盘，make 配方提交 / PR 创建或更新成功后 `rm -f` 删除，失败保留现场）。merge 配方将 `MSG_FILE` 经 `abspath` 绝对化后传给 ws 内 git，并以 MSG 首行作 PR 标题、其余行作 PR 正文，传绝对路径一定正确。MSG 仅建 PR 阶段需要；PR 合并后的清理阶段不传 MSG（若传入且文件存在，清理成功时顺带删除该临时文件）。
+commit / merge 的 MSG 经临时文件传递：统一写 `/tmp/opencode/msg-<时间戳>.txt`（不区分有工作区 / 没有工作区，NAME 不参与文件名；committer / merger 落盘，make 配方提交 / PR 创建或更新成功后 `rm -f` 删除，失败保留现场）。merge 配方将 `MSG_FILE` 经 `abspath` 绝对化后用于 PR 标题/正文（NONE 建 PR 时以首行作标题、其余行作正文），不写入 git 提交；传绝对路径一定正确。MSG 仅建 PR 阶段需要；PR 合并后的清理阶段不传 MSG（若传入且文件存在，清理成功时顺带删除该临时文件）。
 
 远端仓库前提：GitHub 仓库设置仅允许 Squash merge（禁用 merge commit 与 rebase merge）并勾选 Automatically delete head branches——PR 统一以 Squash and merge 进入 main，合并后远端 `task/<名>` 分支由 GitHub 自动删除（清理阶段发现远端分支不存在时跳过删除）。
 
