@@ -108,7 +108,7 @@ debug 产物为 `clients/mihon/build/outputs/apk/debug/jiance-mihon-debug.apk`�
 - 配置漫画库根目录：在仓库根 `.env` 中设置 `COMIC_ROOT=/path/to/comics`（模板见 `.env.example`）
 - 启动：`make run`（构建镜像并启动容器 `localhost/jiance`，默认访问 `http://localhost:8080`，端口可用 `.env` 中的 `JIANCE_PORT` 覆盖）
 - 停止：`make stop`
-- 容器化 E2E：`make test`（先构建前端，再构建并运行 `jiance-e2e` 镜像中的全部用例）
+- 容器化 E2E：`make test`（先构建前端，再构建并运行 e2e 镜像中的全部用例）
 
 ### 5. 质量检查与清理
 

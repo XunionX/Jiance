@@ -548,13 +548,16 @@ build:
 	cd backend && cargo build --release
 	cd frontend && pnpm build
 
+# e2e 镜像 tag 按 ws 名派生：多 ws 并行构建互不覆盖，同 ws 恒定（构建与运行共用）
+JIANCE_E2E_IMAGE := jiance-e2e-$(shell printf '%s' '$(AGENT_WS_NAME)' | sha256sum | cut -c1-8)
+
 test:
 	cd frontend && pnpm build
-	docker build -f e2e/Containerfile -t jiance-e2e .
+	docker build -f e2e/Containerfile -t $(JIANCE_E2E_IMAGE) .
 	# JIANCE_E2E_MODE / JIANCE_DATA_DIR 已由 Containerfile ENV 注入镜像（构建期写入），
 	# docker run 无需额外 -e 传递；global-setup 前置硬校验 JIANCE_E2E_MODE=container，
 	# 宿主机直连（npx playwright test）未设该变量即以非 0 退出，物理封死直连污染。
-	docker run --rm jiance-e2e
+	docker run --rm $(JIANCE_E2E_IMAGE)
 
 # ---- license 头管理（addlicense 工具，make init 安装到 tools/addlicense/，gitignored）----
 ADDLICENSE := tools/addlicense/addlicense

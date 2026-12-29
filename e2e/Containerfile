@@ -24,11 +24,17 @@ RUN mkdir -p "$CARGO_HOME" && printf '%s\n' \
     > "$CARGO_HOME"/config.toml
 ENV CARGO_HTTP_MULTIPLEXING=false
 # cargo fetch 需 bin 目标路径存在：先补 backend/src/main.rs 占位再解析下载依赖
-RUN mkdir -p backend/src && touch backend/src/main.rs && cargo fetch
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir -p backend/src && touch backend/src/main.rs && cargo fetch
 COPY backend/ ./backend/
 # 后端 logging 模块经 include_str! 内嵌仓库级日志配置资产（相对源文件跨目录定位）
 COPY assets/ ./assets/
-RUN cargo build --release --bin jiance
+# target 缓存挂载点跨构建复用（依赖未变不重编）；sharing=locked 让并发构建（含 cp 阶段）
+# 串行不互踩；cache mount 内容不进镜像层，产物 cp 出挂载点落入层内
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    cargo build --release --bin jiance \
+    && cp /app/target/release/jiance /app/jiance-bin
 
 FROM docker.io/node:22-trixie-slim
 WORKDIR /e2e
@@ -70,15 +76,20 @@ RUN set -eux; \
       sed -i -E 's#(https?://)deb\.debian\.org/debian#\1mirrors.cloud.tencent.com/debian#g; s#(https?://)security\.debian\.org/debian-security#\1mirrors.cloud.tencent.com/debian-security#g' "$f"; \
     done; \
     apt-get update
-RUN npm ci && (npx playwright install --with-deps chromium || npx playwright install --with-deps chromium || npx playwright install --with-deps chromium); \
-    s=$?; rm -rf /var/lib/apt/lists/*; exit $s
+# 浏览器下载进 /pw-cache 跨构建复用；同 RUN 拷到镜像层内默认路径 /root/.cache/ms-playwright，供运行期查找
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    --mount=type=cache,target=/pw-cache,sharing=locked \
+    npm ci && (export PLAYWRIGHT_BROWSERS_PATH=/pw-cache; npx playwright install --with-deps chromium || npx playwright install --with-deps chromium || npx playwright install --with-deps chromium); \
+    s=$?; rm -rf /var/lib/apt/lists/*; \
+    if [ "$s" -eq 0 ]; then mkdir -p /root/.cache/ms-playwright && cp -a /pw-cache/. /root/.cache/ms-playwright; fi; \
+    exit $s
 COPY e2e/ ./
 # 运行期依赖说明：基础镜像取 trixie，与 builder 同代（后端二进制在 trixie 上构建，运行期需要
 # glibc ≥ 2.38 与同代 libstdc++）；内置推理管线的 ONNX Runtime 为**静态链入**（实测后端二进制的
 # NEEDED 只有 libstdc++.so.6 / libgcc_s.so.1 / libm / libc，没有 libonnxruntime*），因此运行阶段
 # 不需要额外拷贝 onnxruntime 动态库；libstdc++6 / libgcc_s 由基础镜像自带（node 自身动态依赖它们），
 # 上方显式安装只为把该依赖写明、不随基础镜像变化而丢。
-COPY --from=builder /app/target/release/jiance /target/debug/jiance
+COPY --from=builder /app/jiance-bin /target/debug/jiance
 COPY frontend/dist /frontend/dist
 # vite.config.ts 放 /e2e（node_modules 所在），config 里 import 'vite' 可解析；preview root 仍指向 /frontend 产物
 COPY frontend/vite.config.ts /e2e/vite.config.ts
