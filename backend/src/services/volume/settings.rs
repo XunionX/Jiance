@@ -23,7 +23,7 @@ use std::time::Duration;
 use crate::models::settings::*;
 use crate::util::settings::parse_bounded_integer;
 
-use super::cache::PageCache;
+use super::cache::PageCacheHandle;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -251,17 +251,64 @@ pub(super) fn module_def() -> SettingModuleDef {
     }
 }
 
+/// 卷设置共享句柄：字段经 getter 锁内读取，锁与配置对象不外露。
+///
+/// 状态所有者：句柄自身持有共享设置锁。只读 getter 锁内返回对应字段值，
+/// `validate` 校验当前共享设置并返回校验失败原因，`replace` 整体替换当前共享设置。锁毒化沿用 `unwrap`。
+#[derive(Clone)]
+pub(super) struct VolumeSettingsHandle {
+    settings: Arc<Mutex<VolumeSettings>>,
+}
+
+impl VolumeSettingsHandle {
+    pub(super) fn new(settings: VolumeSettings) -> Self {
+        Self {
+            settings: Arc::new(Mutex::new(settings)),
+        }
+    }
+
+    pub(super) fn thumbnail_max_edge(&self) -> u32 {
+        self.settings.lock().unwrap().thumbnail_max_edge
+    }
+
+    pub(super) fn thumbnail_jpeg_quality(&self) -> u8 {
+        self.settings.lock().unwrap().thumbnail_jpeg_quality
+    }
+
+    pub(super) fn page_cache_max_entries(&self) -> usize {
+        self.settings.lock().unwrap().page_cache_max_entries
+    }
+
+    pub(super) fn page_cache_max_bytes(&self) -> u64 {
+        self.settings.lock().unwrap().page_cache_max_bytes
+    }
+
+    pub(super) fn io_handle_ttl(&self) -> Duration {
+        self.settings.lock().unwrap().io_handle_ttl
+    }
+
+    pub(super) fn io_sweep_interval(&self) -> Duration {
+        self.settings.lock().unwrap().io_sweep_interval
+    }
+
+    /// 校验当前共享设置（清扫间隔不超过句柄 TTL），返回校验失败原因。
+    pub(super) fn validate(&self) -> Result<(), String> {
+        self.settings.lock().unwrap().validate()
+    }
+
+    pub(super) fn replace(&self, settings: VolumeSettings) {
+        *self.settings.lock().unwrap() = settings;
+    }
+}
+
 /// 卷设置运行时更新器，只共享设置与页缓存。
 pub(super) struct VolumeSettingsUpdateHandler {
-    settings: Arc<Mutex<VolumeSettings>>,
-    page_cache: Arc<Mutex<PageCache>>,
+    settings: VolumeSettingsHandle,
+    page_cache: PageCacheHandle,
 }
 
 impl VolumeSettingsUpdateHandler {
-    pub(super) fn new(
-        settings: Arc<Mutex<VolumeSettings>>,
-        page_cache: Arc<Mutex<PageCache>>,
-    ) -> Self {
+    pub(super) fn new(settings: VolumeSettingsHandle, page_cache: PageCacheHandle) -> Self {
         Self {
             settings,
             page_cache,
@@ -275,7 +322,14 @@ impl SettingsUpdateHandler for VolumeSettingsUpdateHandler {
     /// 未出现字段保持当前值；解析、范围校验与组合约束全部通过后才替换共享配置。
     /// 任一出现字段非法时配置与页缓存均保持当前值。
     fn apply(&self, settings: &HashMap<String, String>) -> Result<(), String> {
-        let mut candidate = *self.settings.lock().unwrap();
+        let mut candidate = VolumeSettings {
+            thumbnail_max_edge: self.settings.thumbnail_max_edge(),
+            thumbnail_jpeg_quality: self.settings.thumbnail_jpeg_quality(),
+            page_cache_max_entries: self.settings.page_cache_max_entries(),
+            page_cache_max_bytes: self.settings.page_cache_max_bytes(),
+            io_handle_ttl: self.settings.io_handle_ttl(),
+            io_sweep_interval: self.settings.io_sweep_interval(),
+        };
 
         if let Some(raw) = settings.get(KEY_THUMBNAIL_MAX_EDGE) {
             candidate.thumbnail_max_edge =
@@ -324,17 +378,18 @@ impl SettingsUpdateHandler for VolumeSettingsUpdateHandler {
 
         candidate.validate()?;
 
-        let mut current = self.settings.lock().unwrap();
-        let mut page_cache = self.page_cache.lock().unwrap();
-        *current = candidate;
-        page_cache.apply_max_entries(current.page_cache_max_entries);
-        page_cache.apply_max_bytes(current.page_cache_max_bytes);
+        self.settings.replace(candidate);
+        self.page_cache.apply_limits(
+            candidate.page_cache_max_entries,
+            candidate.page_cache_max_bytes,
+        );
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::cache::PageCache;
     use super::*;
 
     fn valid_raw() -> HashMap<String, String> {
@@ -362,7 +417,18 @@ mod tests {
         )
     }
 
-    fn cache_snapshot(cache: &PageCache) -> (usize, u64, usize, u64) {
+    fn current_settings(handle: &VolumeSettingsHandle) -> (u32, u8, usize, u64, Duration, Duration) {
+        (
+            handle.thumbnail_max_edge(),
+            handle.thumbnail_jpeg_quality(),
+            handle.page_cache_max_entries(),
+            handle.page_cache_max_bytes(),
+            handle.io_handle_ttl(),
+            handle.io_sweep_interval(),
+        )
+    }
+
+    fn cache_snapshot(cache: &PageCacheHandle) -> (usize, u64, usize, u64) {
         let stats = cache.stats();
         (
             stats.entries,
@@ -480,18 +546,18 @@ mod tests {
 
         #[test]
         fn updates_shared_settings_and_page_cache_limits_for_valid_full_settings() {
-            let settings = Arc::new(Mutex::new(VolumeSettings::default()));
-            let page_cache = Arc::new(Mutex::new(PageCache::new(
+            let settings = VolumeSettingsHandle::new(VolumeSettings::default());
+            let page_cache = PageCacheHandle::new(PageCache::new(
                 DEFAULT_PAGE_CACHE_MAX_ENTRIES,
                 DEFAULT_PAGE_CACHE_MAX_BYTES,
-            )));
+            ));
             let handler =
-                VolumeSettingsUpdateHandler::new(Arc::clone(&settings), Arc::clone(&page_cache));
+                VolumeSettingsUpdateHandler::new(settings.clone(), page_cache.clone());
 
             handler.apply(&valid_raw()).unwrap();
 
             assert_eq!(
-                snapshot(*settings.lock().unwrap()),
+                current_settings(&settings),
                 (
                     512,
                     73,
@@ -501,37 +567,34 @@ mod tests {
                     Duration::from_secs(5),
                 )
             );
-            assert_eq!(
-                cache_snapshot(&page_cache.lock().unwrap()),
-                (0, 0, 256, 128 * MIB)
-            );
+            assert_eq!(cache_snapshot(&page_cache), (0, 0, 256, 128 * MIB));
         }
 
         #[test]
         fn keeps_shared_settings_and_page_cache_stats_unchanged_for_invalid_settings() {
-            let settings = Arc::new(Mutex::new(VolumeSettings::default()));
-            let page_cache = Arc::new(Mutex::new(PageCache::new(
+            let settings = VolumeSettingsHandle::new(VolumeSettings::default());
+            let page_cache = PageCacheHandle::new(PageCache::new(
                 DEFAULT_PAGE_CACHE_MAX_ENTRIES,
                 DEFAULT_PAGE_CACHE_MAX_BYTES,
-            )));
+            ));
             let handler =
-                VolumeSettingsUpdateHandler::new(Arc::clone(&settings), Arc::clone(&page_cache));
+                VolumeSettingsUpdateHandler::new(settings.clone(), page_cache.clone());
             handler.apply(&valid_raw()).unwrap();
-            let settings_before = snapshot(*settings.lock().unwrap());
-            let cache_before = cache_snapshot(&page_cache.lock().unwrap());
+            let settings_before = current_settings(&settings);
+            let cache_before = cache_snapshot(&page_cache);
 
             let mut non_integer = valid_raw();
             non_integer.insert(KEY_PAGE_CACHE_MAX_ENTRIES.to_string(), "many".to_string());
             assert!(handler.apply(&non_integer).is_err());
-            assert_eq!(snapshot(*settings.lock().unwrap()), settings_before);
-            assert_eq!(cache_snapshot(&page_cache.lock().unwrap()), cache_before);
+            assert_eq!(current_settings(&settings), settings_before);
+            assert_eq!(cache_snapshot(&page_cache), cache_before);
 
             let mut invalid_combination = valid_raw();
             invalid_combination.insert(KEY_IO_HANDLE_TTL_SECS.to_string(), "2".to_string());
             invalid_combination.insert(KEY_IO_SWEEP_INTERVAL_SECS.to_string(), "3".to_string());
             assert!(handler.apply(&invalid_combination).is_err());
-            assert_eq!(snapshot(*settings.lock().unwrap()), settings_before);
-            assert_eq!(cache_snapshot(&page_cache.lock().unwrap()), cache_before);
+            assert_eq!(current_settings(&settings), settings_before);
+            assert_eq!(cache_snapshot(&page_cache), cache_before);
         }
     }
 }
