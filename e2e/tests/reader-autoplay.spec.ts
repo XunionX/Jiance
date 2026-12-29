@@ -263,9 +263,12 @@ test.describe('AutoPlay', () => {
   });
 
   /**
-   * 正常 - 自动翻页在慢加载下等待页面加载完成后才翻页
-   * 场景：注入瞬态路由延迟图片响应，启动自动翻页，验证页码在图片加载完成后才递增
-   * 覆盖：循环模型（nextPage() 返回本屏事实（图片对象列表 + 页范围）→ 等一拍）驱动的翻页时序
+   * 正常 - 自动翻页应等待页面加载完成后再翻页
+   * 场景：关闭自动换卷、间隔 1 秒，第 2 页图片响应瞬态延迟 2 秒放行；点击开始后第 2 页请求
+   *       发出即进入第 2 页（新一屏立即建立），响应未返回期间页码保持第 2 页、不得提前进入
+   *       第 3 页；响应返回并经过间隔后页码前进到第 3 页（末页不换卷）
+   * 覆盖：自动播放「每轮请求之后先等本屏图片全部加载完成，再等用户间隔，然后才进入下一轮
+   *       翻页」（docs/自动播放.md 运行循环 / 等一拍）
    */
   test('正常 - 自动翻页应等待页面加载完成后再翻页', async ({ page, perfBaseline }) => {
     // 打开阅读器
@@ -286,27 +289,97 @@ test.describe('AutoPlay', () => {
     const totalPages = parseInt(match![2]!);
     expect(totalPages).toBeGreaterThan(1);
 
-    // 打开自动播放面板，设置间隔为 1 秒
-    await page.keyboard.press('a');
-    await expect(page.locator('[data-testid="auto-play-panel"]')).toBeVisible({ timeout: 3000 });
-    const input = page.locator('[data-testid="auto-play-panel"] input[type="number"]');
-    await input.fill('1');
-    await page.locator('[data-testid="auto-play-start"]').click();
+    // 第 2 页（URL 页索引 1）响应延迟 2 秒放行，构造「图片加载完成前」窗口
+    const restoreRoute = await routeTransientFailure(page, '**/api/volumes/*/pages/1*', { delayMs: 2000 });
+    try {
+      // 启动前挂好第 2 页请求 / 响应等待：响应到达时置标志，供延迟窗口内检查
+      const page2Request = page.waitForRequest((req) =>
+        /\/api\/volumes\/\d+\/pages\/1$/.test(new URL(req.url()).pathname),
+      );
+      let page2Responded = false;
+      const page2Response = page.waitForResponse(
+        (resp) =>
+          /\/api\/volumes\/\d+\/pages\/1$/.test(new URL(resp.url()).pathname) &&
+          resp.status() === 200,
+      );
+      void page2Response.then(
+        () => {
+          page2Responded = true;
+        },
+        () => {},
+      );
 
-    // 等待运行状态条目出现（进行中）
-    await expect(autoPlayMessage(page)).toHaveAttribute('data-status', 'pending', { timeout: 3000 });
+      // 打开自动播放面板：间隔 1 秒、取消自动换卷（全程停留首卷）
+      await page.keyboard.press('a');
+      await expect(page.locator('[data-testid="auto-play-panel"]')).toBeVisible({ timeout: 3000 });
+      const input = page.locator('[data-testid="auto-play-panel"] input[type="number"]');
+      await input.fill('1');
+      await page.locator('[data-testid="auto-play-panel"] input[type="checkbox"]').uncheck();
+      await page.locator('[data-testid="auto-play-start"]').click();
 
-    // 等待翻页：1 秒间隔 + 图片加载时间，确保翻到第 2 页（缓冲按性能基线缩放）
-    await waitForPerf(page, 8000, perfBaseline);
-    const updatedText = (await pageLabel.textContent()) || '';
-    const updatedMatch = updatedText.match(/(\d+)\s*\/\s*(\d+)/);
-    expect(updatedMatch).toBeTruthy();
-    const currentPage = parseInt(updatedMatch![1]!);
-    // 确保已翻到第2页（至少前进了一页）
-    expect(currentPage).toBeGreaterThanOrEqual(2);
+      // 等待运行状态条目出现（进行中）
+      await expect(autoPlayMessage(page)).toHaveAttribute('data-status', 'pending', { timeout: 3000 });
 
-    // 停止自动播放
-    await page.keyboard.press('a');
+      // 第 2 页请求发出后，新一屏立即建立：页码进入第 2 页
+      await page2Request;
+      await expect
+        .poll(
+          async () => {
+            const text = (await pageLabel.innerText()) || '';
+            const m = text.match(/(\d+)\s*\//);
+            return m ? parseInt(m[1]!) : NaN;
+          },
+          {
+            timeout: scaleMs(3000, perfBaseline),
+            intervals: [20],
+            message: '第 2 页请求发出后，页码应进入第 2 页',
+          },
+        )
+        .toBe(2);
+
+      // 延迟窗口（第 2 页图片响应尚未返回）：页码必须保持第 2 页，不得提前进入第 3 页
+      let prematureFlip = false;
+      await expect
+        .poll(
+          async () => {
+            if (page2Responded) return true;
+            const text = (await pageLabel.innerText()) || '';
+            const m = text.match(/(\d+)\s*\//);
+            if (!m || parseInt(m[1]!) !== 2) prematureFlip = true;
+            return false;
+          },
+          {
+            timeout: scaleMs(6000, perfBaseline),
+            intervals: [20],
+            message: '第 2 页图片响应返回前，页码应保持第 2 页',
+          },
+        )
+        .toBe(true);
+      expect(page2Responded, '第 2 页图片响应应已返回').toBe(true);
+      expect(prematureFlip, '第 2 页图片响应未返回前，页码不得提前进入第 3 页').toBe(false);
+
+      // 响应返回并经过间隔后：页码前进到第 3 页（末页不换卷，自动播放随后正常结束）
+      await page2Response;
+      await expect
+        .poll(
+          async () => {
+            const text = (await pageLabel.innerText()) || '';
+            const m = text.match(/(\d+)\s*\//);
+            return m ? parseInt(m[1]!) : NaN;
+          },
+          {
+            timeout: scaleMs(8000, perfBaseline),
+            intervals: [20],
+            message: '第 2 页图片加载完成并经过间隔后，页码应进入第 3 页',
+          },
+        )
+        .toBe(3);
+
+      // 停止自动播放
+      await page.keyboard.press('a');
+    } finally {
+      await restoreRoute();
+    }
   });
 
   /**

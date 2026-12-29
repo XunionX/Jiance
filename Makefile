@@ -324,21 +324,18 @@ agent-commit:
 #     git worktree remove --force 移除 ws；git branch -d/-D 删除本地分支；
 #     MSG_FILE 非空且文件存在时顺带删除该临时文件；输出清理摘要，exit 0。
 #   建 PR 阶段（OPEN / NONE；校验 MSG_FILE 非空、存在、非空）:
-#     MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后传给 ws 内 git（修复相对路径在 ws 内解析错位）。
+#     MSG_FILE 相对主工作区根解析，经 $(abspath) 绝对化为 MSG_ABS 后用于 PR 标题/正文（修复相对路径解析错位）。
 #   分支A（ws 内合并主干进行中，ws 内存在 MERGE_HEAD，且已无未解决冲突）:
 #     校验 git -C ws ls-files -u；仍有未解决冲突 → 报错列出冲突文件并 exit 1（状态保留）；
 #     已解决 → git -C ws commit -m "merge: main" 完成 ws 内合并提交
-#     （正常流程中该合并提交由 /ws-ckpt 在 MERGE_HEAD 下自然创建，本分支为配方兜底），随后落入 squash 步骤。
+#     （正常流程中该合并提交由 /ws-ckpt 在 MERGE_HEAD 下自然创建，本分支为配方兜底），随后落入推送步骤。
 #   分支B（新合并，ws 内无 MERGE_HEAD）:
 #     校验有可合并提交（origin/main..task/$(NAME)）、ws 工作区干净后，先在 ws 内 git -C ws merge origin/main -m "merge: main"
-#     将远端主干合并进 task 分支；成功 → 落入 squash 步骤；
+#     将远端主干合并进 task 分支；成功 → 落入推送步骤；
 #     冲突 → ws 内 MERGE_HEAD 状态自然保留，报错列出冲突文件，exit 1（不清理，ws/分支保留）。
-#   squash 步骤（两分支共用，顺序落入）:
-#     git -C ws reset --soft origin/main（task 分支 HEAD 移到远端主干 HEAD，index 保留当前完整内容）
-#     + git -C ws commit -F "$(MSG_ABS)"（squash 成单提交，父 = origin/main；内容 = 任务相对主干全部改动，含已解决冲突结果）。
-#   推送: git -C ws push --force-with-lease -u origin task/$(NAME)（失败报错退出）。
-#   PR: OPEN → 不重复创建，输出已有 PR URL；NONE → 以 MSG 首行为标题、其余行为正文（--body-file 临时文件）
-#       执行 gh pr create --base main --head task/$(NAME)。
+#   推送步骤（两分支共用，顺序落入）:
+#     git -C ws push -u origin task/$(NAME)（失败报错退出）。
+#   PR: OPEN → 用 MSG 首行为标题、其余行为正文（--body-file 临时文件）执行 gh pr edit 更新已有 PR，不重复创建；NONE → 以 MSG 首行为标题、其余行为正文（--body-file 临时文件）执行 gh pr create --base main --head task/$(NAME)。
 #   成功: PR 创建/更新后删除 MSG 临时文件（失败保留现场），输出 PR URL 并提示到 GitHub 用 Squash and merge 合并、
 #         合并完成后在 /ws-merge 确认以继续清理。
 #   建 PR 阶段不更新本地 main、不移除 worktree、不删除分支。
@@ -376,7 +373,7 @@ agent-ws-merge:
 		PR_URL=$$(printf "%s" "$$PR_INFO" | cut -d"|" -f3); \
 		if [ "$$PR_MERGED" = "true" ]; then \
 			PR_STATE="MERGED"; \
-		elif [ "$$PR_API_STATE" = "open" ]; then \
+		elif [ "$$PR_API_STATE" = "OPEN" ] || [ "$$PR_API_STATE" = "open" ]; then \
 			PR_STATE="OPEN"; \
 		else \
 			PR_STATE="CLOSED"; \
@@ -483,28 +480,26 @@ agent-ws-merge:
 		fi; \
 		echo "ws 内合并远端主干 origin/main 成功"; \
 	fi; \
-	if ! git -C $(AGENT_WS_DIR)/$(NAME) reset --soft origin/main; then \
-		echo "错误: ws 内 reset --soft origin/main 失败（worktree 可能已处于中间态，请排查后重试）" >&2; \
-		exit 1; \
-	fi; \
-	if ! git -C $(AGENT_WS_DIR)/$(NAME) commit -F "$(MSG_ABS)"; then \
-		echo "错误: ws 内 squash 提交失败（MSG 已保留: $(MSG_ABS)）" >&2; \
-		exit 1; \
-	fi; \
-	if ! git -C $(AGENT_WS_DIR)/$(NAME) push --force-with-lease -u origin task/$(NAME); then \
+	if ! git -C $(AGENT_WS_DIR)/$(NAME) push -u origin task/$(NAME); then \
 		echo "错误: 推送远端任务分支 task/$(NAME) 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 		exit 1; \
 	fi; \
+	PR_TITLE=$$(head -n 1 "$(MSG_ABS)" | sed "s/\r$$//"); \
+	PR_BODY_FILE="/tmp/opencode/pr-body-$(NAME)-$$$$.txt"; \
+	if ! tail -n +2 "$(MSG_ABS)" > "$$PR_BODY_FILE"; then \
+		echo "错误: 写入 PR 正文临时文件失败: $$PR_BODY_FILE（MSG 已保留: $(MSG_ABS)）" >&2; \
+		exit 1; \
+	fi; \
 	if [ "$$PR_STATE" = "OPEN" ]; then \
-		rm -f "$(MSG_ABS)"; \
-		echo "PR 已更新（squash 提交已推送到 task/$(NAME)）: $$PR_URL"; \
-	else \
-		PR_TITLE=$$(head -n 1 "$(MSG_ABS)" | sed "s/\r$$//"); \
-		PR_BODY_FILE="/tmp/opencode/pr-body-$(NAME)-$$$$.txt"; \
-		if ! tail -n +2 "$(MSG_ABS)" > "$$PR_BODY_FILE"; then \
-			echo "错误: 写入 PR 正文临时文件失败: $$PR_BODY_FILE（MSG 已保留: $(MSG_ABS)）" >&2; \
+		if ! gh pr edit "$$PR_URL" --title "$$PR_TITLE" --body-file "$$PR_BODY_FILE"; then \
+			echo "错误: 更新 PR 标题/正文失败（MSG 已保留: $(MSG_ABS)）" >&2; \
+			rm -f "$$PR_BODY_FILE"; \
 			exit 1; \
 		fi; \
+		rm -f "$$PR_BODY_FILE"; \
+		rm -f "$(MSG_ABS)"; \
+		echo "PR 已更新（task/$(NAME) 提交已推送）: $$PR_URL"; \
+	else \
 		if ! PR_OUT=$$(gh pr create --base main --head "task/$(NAME)" --title "$$PR_TITLE" --body-file "$$PR_BODY_FILE"); then \
 			echo "错误: 创建 PR 失败（MSG 已保留: $(MSG_ABS)）" >&2; \
 			rm -f "$$PR_BODY_FILE"; \
@@ -513,7 +508,7 @@ agent-ws-merge:
 		rm -f "$$PR_BODY_FILE"; \
 		PR_URL="$$PR_OUT"; \
 		rm -f "$(MSG_ABS)"; \
-		echo "PR 已创建（squash 提交已推送到 task/$(NAME)）: $$PR_URL"; \
+		echo "PR 已创建（task/$(NAME) 提交已推送）: $$PR_URL"; \
 	fi; \
 	echo "请到 GitHub 用 Squash and merge 合并；合并完成后在 /ws-merge 确认以继续清理"'
 

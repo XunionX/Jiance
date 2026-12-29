@@ -30,10 +30,12 @@ use crate::models::volume_kind::VolumeKind;
 use crate::services::compression_cache::CompressionCacheService;
 use crate::services::task::TaskService;
 
-use super::cache::{PageCache, PageCacheEntry};
+use super::cache::{PageCache, PageCacheEntry, PageCacheHandle};
 use super::io;
 use super::io::read::VolumeIOReadHandle;
-use super::settings::{module_def, VolumeSettings, VolumeSettingsUpdateHandler};
+use super::settings::{
+    module_def, VolumeSettings, VolumeSettingsHandle, VolumeSettingsUpdateHandler,
+};
 
 /// 批量缩略图生成任务类型。
 const THUMBNAIL_GENERATION_TASK_TYPE: &str = "thumbnail_generation";
@@ -43,34 +45,133 @@ pub struct VolumeService {
     pool: SqlitePool,
     compression_cache: CompressionCacheService,
     task_service: TaskService,
-    readers: Arc<Mutex<HashMap<i64, CachedReader>>>,
-    open_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    readers: ReaderCache,
+    open_locks: OpenLocks,
     sweeper_started: Arc<AtomicBool>,
-    page_cache: Arc<Mutex<PageCache>>,
-    settings: Arc<Mutex<VolumeSettings>>,
+    page_cache: PageCacheHandle,
+    settings: VolumeSettingsHandle,
     thumbnail_task_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// 读取实现缓存：按卷 id 缓存已打开的读取实现与最后一次请求时刻。
+///
+/// 状态所有者：句柄自身持有共享缓存锁；方法只在锁内操作条目，不负责日志。
+#[derive(Clone)]
+struct ReaderCache {
+    entries: Arc<Mutex<HashMap<i64, CachedReader>>>,
+}
+
 /// 读取实现缓存条目：已打开的读取实现与最后一次请求时刻。
-pub(super) struct CachedReader {
+struct CachedReader {
     reader: Arc<dyn VolumeIOReadHandle>,
     last_requested: Instant,
 }
 
-/// `open_reader` 期间持有的打开锁条目清理守卫：Drop 时移除本卷在 `open_locks` 中的条目。
+impl ReaderCache {
+    fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 查询卷的读取实现：命中时把该卷最近请求时刻刷新为当前并返回同一读取实现，未命中返回 `None`。
+    fn get_and_touch(&self, volume_id: i64) -> Option<Arc<dyn VolumeIOReadHandle>> {
+        let mut entries = self.entries.lock().unwrap();
+        entries.get_mut(&volume_id).map(|cached| {
+            cached.last_requested = Instant::now();
+            Arc::clone(&cached.reader)
+        })
+    }
+
+    /// 写入卷的读取实现并把最近请求时刻置为当前；同一卷重复插入覆盖原条目。
+    fn insert(&self, volume_id: i64, reader: Arc<dyn VolumeIOReadHandle>) {
+        self.entries.lock().unwrap().insert(
+            volume_id,
+            CachedReader {
+                reader,
+                last_requested: Instant::now(),
+            },
+        );
+    }
+
+    /// 按卷 id 批量移除条目；不存在的 id 为 no-op。
+    fn remove(&self, ids: &[i64]) {
+        let mut entries = self.entries.lock().unwrap();
+        for id in ids {
+            entries.remove(id);
+        }
+    }
+
+    /// 移除满足 `now - last_requested >= ttl` 的过期条目并返回被移除卷 id 列表。
+    fn sweep_expired(&self, now: Instant, ttl: Duration) -> Vec<i64> {
+        let mut entries = self.entries.lock().unwrap();
+        let expired: Vec<i64> = entries
+            .iter()
+            .filter(|(_, cached)| now.duration_since(cached.last_requested) >= ttl)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            entries.remove(id);
+        }
+        expired
+    }
+
+    fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+}
+
+/// 按卷打开锁：同卷并发首次打开串行化。
+///
+/// 状态所有者：句柄自身持有锁映射；`acquire` 返回的守卫在 `Drop` 时移除本卷条目。
+#[derive(Clone)]
+struct OpenLocks {
+    locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl OpenLocks {
+    fn new() -> Self {
+        Self {
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 获取卷的打开锁守卫：已有条目直接取用，否则新建。
+    ///
+    /// 等待互斥期间 future 被取消时不返回守卫，映射条目保留。
+    async fn acquire(&self, volume_id: i64) -> OpenLockGuard {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            locks
+                .entry(volume_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = lock.lock_owned().await;
+        OpenLockGuard {
+            _guard: guard,
+            locks: Arc::clone(&self.locks),
+            id: volume_id,
+        }
+    }
+}
+
+/// 打开锁守卫：`Drop` 时先移除本卷在锁映射中的条目，随后释放互斥。
 ///
 /// 打开锁只用于串行化同一卷的并发首次打开——读取实现入缓存后，后续 `open_reader` 第一步即
 /// 命中缓存、不再触碰 `open_locks`。因此打开结束（成功写入缓存或错误返回）
-/// 即须移除条目，否则条目随「曾被未命中打开过的卷 id」单调增长。等待者持有的是条目的 `Arc`
+/// 即须移除条目，否则条目随「曾被未命中打开过的卷 id」单调增长。字段在 `Drop::drop`
+/// 返回后才按声明顺序释放，故条目移除先于 `_guard` 释放；等待者持有的是条目的 `Arc`
 /// 克隆，移除映射条目不影响其等待与后续取用，仅使此后新来的 `open_reader` 另建条目。
 struct OpenLockGuard {
-    open_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     id: i64,
 }
 
 impl Drop for OpenLockGuard {
     fn drop(&mut self) {
-        self.open_locks.lock().unwrap().remove(&self.id);
+        self.locks.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -170,18 +271,18 @@ impl VolumeService {
             pool,
             compression_cache,
             task_service,
-            readers: Arc::new(Mutex::new(HashMap::new())),
-            open_locks: Arc::new(Mutex::new(HashMap::new())),
+            readers: ReaderCache::new(),
+            open_locks: OpenLocks::new(),
             sweeper_started: Arc::new(AtomicBool::new(false)),
-            page_cache: Arc::new(Mutex::new(page_cache)),
-            settings: Arc::new(Mutex::new(settings)),
+            page_cache: PageCacheHandle::new(page_cache),
+            settings: VolumeSettingsHandle::new(settings),
             thumbnail_task_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     /// 校验当前卷设置并启动读取实现清扫循环；重复调用不会重复启动。
     pub fn initialize(&self) -> Result<(), String> {
-        self.settings.lock().unwrap().validate()?;
+        self.settings.validate()?;
         if self.sweeper_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -190,26 +291,12 @@ impl VolumeService {
         tokio::spawn(async move {
             // 每轮循环读取当前清扫间隔与句柄 TTL，运行中的循环随配置更新改变节奏与过期口径
             loop {
-                let (interval, ttl): (Duration, Duration) = {
-                    let settings = this.settings.lock().unwrap();
-                    settings.validate().expect("卷 IO 设置校验失败");
-                    (settings.io_sweep_interval, settings.io_handle_ttl)
-                };
+                this.settings.validate().expect("卷 IO 设置校验失败");
+                let interval = this.settings.io_sweep_interval();
+                let ttl = this.settings.io_handle_ttl();
                 tokio::time::sleep(interval).await;
 
-                let removed = {
-                    let now = Instant::now();
-                    let mut readers = this.readers.lock().unwrap();
-                    let expired: Vec<i64> = readers
-                        .iter()
-                        .filter(|(_, cached)| now.duration_since(cached.last_requested) >= ttl)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in &expired {
-                        readers.remove(id);
-                    }
-                    expired
-                };
+                let removed = this.readers.sweep_expired(Instant::now(), ttl);
                 if !removed.is_empty() {
                     log::debug!(
                         "[io] swept {} expired handles: {:?}",
@@ -230,8 +317,8 @@ impl VolumeService {
         SettingsModuleRegistration {
             definition: module_def(),
             update: Arc::new(VolumeSettingsUpdateHandler::new(
-                Arc::clone(&self.settings),
-                Arc::clone(&self.page_cache),
+                self.settings.clone(),
+                self.page_cache.clone(),
             )),
         }
     }
@@ -419,38 +506,17 @@ impl VolumeService {
         &self,
         volume: &Volume,
     ) -> Result<Arc<dyn VolumeIOReadHandle>, AppError> {
-        {
-            let mut readers = self.readers.lock().unwrap();
-            if let Some(cached) = readers.get_mut(&volume.id) {
-                cached.last_requested = Instant::now();
-                return Ok(Arc::clone(&cached.reader));
-            }
+        if let Some(reader) = self.readers.get_and_touch(volume.id) {
+            return Ok(reader);
         }
 
-        let lock = {
-            let mut locks = self.open_locks.lock().unwrap();
-            locks
-                .entry(volume.id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().await;
-
-        // 打开结束即移除本卷的打开锁条目（Drop 时清理）：成功与失败（含下方错误返回）
-        // 两条路径都会清理。本守卫在 `_guard` 之后声明，故 Drop 先于互斥释放触发，且必定在
-        // 缓存写入 / 返回错误之后——避免「缓存尚无实现、锁已移除」的并发重复构造窗口。
+        // 打开结束即移除本卷的打开锁条目（守卫 Drop 时清理）：成功与失败（含下方错误返回）
+        // 两条路径都会清理；守卫持有至函数返回，缓存写入 / 错误返回先于条目移除与互斥释放。
         // 已持有条目 `Arc` 克隆的等待者不受移除影响。
-        let _open_lock_guard = OpenLockGuard {
-            open_locks: Arc::clone(&self.open_locks),
-            id: volume.id,
-        };
+        let _open_lock_guard = self.open_locks.acquire(volume.id).await;
 
-        {
-            let mut readers = self.readers.lock().unwrap();
-            if let Some(cached) = readers.get_mut(&volume.id) {
-                cached.last_requested = Instant::now();
-                return Ok(Arc::clone(&cached.reader));
-            }
+        if let Some(reader) = self.readers.get_and_touch(volume.id) {
+            return Ok(reader);
         }
 
         let kind = volume.source_kind;
@@ -479,13 +545,7 @@ impl VolumeService {
             volume.source_kind
         );
 
-        self.readers.lock().unwrap().insert(
-            volume.id,
-            CachedReader {
-                reader: Arc::clone(&reader),
-                last_requested: Instant::now(),
-            },
-        );
+        self.readers.insert(volume.id, Arc::clone(&reader));
         Ok(reader)
     }
 
@@ -730,17 +790,14 @@ impl VolumeService {
         // 失败位校验在未命中页缓存后进行；
         // 标记后页缓存已清空，页缓存命中只可能是未标记卷的正常缓存页。
         let key = (id, page);
-        {
-            let mut c = self.page_cache.lock().unwrap();
-            if let Some(entry) = c.get(&key) {
-                return Ok(Access::Ready(PageData {
-                    page_index: page,
-                    bytes: entry.bytes,
-                    mime: entry.mime,
-                    width: entry.width,
-                    height: entry.height,
-                }));
-            }
+        if let Some(entry) = self.page_cache.cached_page(key) {
+            return Ok(Access::Ready(PageData {
+                page_index: page,
+                bytes: entry.bytes,
+                mime: entry.mime,
+                width: entry.width,
+                height: entry.height,
+            }));
         }
 
         let volume = self.get_volume(id).await?;
@@ -785,18 +842,15 @@ impl VolumeService {
             Ok(Err(_)) | Err(_) => return Err(self.record_read_failure(id, page).await),
         };
         let bytes = data.bytes.clone();
-        {
-            let mut c = self.page_cache.lock().unwrap();
-            c.put(
-                key,
-                PageCacheEntry {
-                    bytes: data.bytes,
-                    mime: data.mime,
-                    width: data.width,
-                    height: data.height,
-                },
-            );
-        }
+        self.page_cache.put_page(
+            key,
+            PageCacheEntry {
+                bytes: data.bytes,
+                mime: data.mime,
+                width: data.width,
+                height: data.height,
+            },
+        );
         Ok(Access::Ready(PageData {
             page_index: page,
             bytes,
@@ -823,25 +877,18 @@ impl VolumeService {
         end: usize,
     ) -> Result<Access<Vec<PageData>>, AppError> {
         // 整段命中才走缓存：任一页缺失即整段读取，不把缓存页与读取页拼成部分结果
-        let requested_len = end - start + 1;
-        let mut cached = Vec::with_capacity(requested_len);
-        {
-            let mut c = self.page_cache.lock().unwrap();
-            for page in start..=end {
-                match c.get(&(id, page)) {
-                    Some(entry) => cached.push(PageData {
-                        page_index: page,
-                        bytes: entry.bytes,
-                        mime: entry.mime,
-                        width: entry.width,
-                        height: entry.height,
-                    }),
-                    None => break,
-                }
-            }
-        }
-        if cached.len() == requested_len {
-            return Ok(Access::Ready(cached));
+        if let Some(entries) = self.page_cache.cached_range(id, start, end) {
+            let pages = entries
+                .into_iter()
+                .map(|(page, entry)| PageData {
+                    page_index: page,
+                    bytes: entry.bytes,
+                    mime: entry.mime,
+                    width: entry.width,
+                    height: entry.height,
+                })
+                .collect();
+            return Ok(Access::Ready(pages));
         }
 
         let volume = self.get_volume(id).await?;
@@ -885,20 +932,21 @@ impl VolumeService {
             Ok(Err(e @ AppError::BadRequest(_))) => return Err(e),
             Ok(Err(_)) | Err(_) => return Err(self.record_read_failure(id, start).await),
         };
-        {
-            let mut c = self.page_cache.lock().unwrap();
-            for data in &pages {
-                c.put(
-                    (id, data.page_index),
+        let entries: Vec<(usize, PageCacheEntry)> = pages
+            .iter()
+            .map(|data| {
+                (
+                    data.page_index,
                     PageCacheEntry {
                         bytes: data.bytes.clone(),
                         mime: data.mime,
                         width: data.width,
                         height: data.height,
                     },
-                );
-            }
-        }
+                )
+            })
+            .collect();
+        self.page_cache.put_pages(id, entries);
         Ok(Access::Ready(pages))
     }
 
@@ -907,8 +955,10 @@ impl VolumeService {
     /// 单张按需路径每次生成都取当前值；批量任务在任务开始时调用一次、整批复用，使同批产物
     /// 参数一致且可追溯——批内不随热更新变化，新值在下一批生效。
     fn thumbnail_snapshot(&self) -> (u32, u8) {
-        let settings = self.settings.lock().unwrap();
-        (settings.thumbnail_max_edge, settings.thumbnail_jpeg_quality)
+        (
+            self.settings.thumbnail_max_edge(),
+            self.settings.thumbnail_jpeg_quality(),
+        )
     }
 
     /// 生成（或返回已缓存的）单页缩略图，采用显式传入的参数。
@@ -1126,10 +1176,7 @@ impl VolumeService {
     /// 移动 / 改名内容未变，故页缓存与缩略图保持有效（内容变更的页缓存与缩略图另行清理）。
     /// 不存在的 id 为 no-op；`open_locks` 中的打开锁条目随各自打开结束自行清理，此处无需处理。
     pub fn invalidate_io_handles(&self, ids: &[i64]) {
-        let mut readers = self.readers.lock().unwrap();
-        for id in ids {
-            readers.remove(id);
-        }
+        self.readers.remove(ids);
     }
 
     /// 按卷 ID 批量删除页缓存条目。
@@ -1137,9 +1184,7 @@ impl VolumeService {
         if ids.is_empty() {
             return;
         }
-        if let Ok(mut g) = self.page_cache.lock() {
-            g.remove_volumes(ids);
-        }
+        self.page_cache.remove_volumes(ids);
     }
 
     /// 按卷 ID 删除磁盘缩略图子目录（`<thumb_dir>/<id>/`）。
@@ -1185,21 +1230,21 @@ impl VolumeService {
     // --------------------------- 监控 ---------------------------
 
     pub fn page_cache_stats(&self) -> PageCacheStats {
-        self.page_cache.lock().unwrap().stats()
+        self.page_cache.stats()
     }
 
     pub fn io_cache_stats(&self) -> IOCacheStats {
-        let settings = self.settings.lock().unwrap();
         IOCacheStats {
-            open_handles: self.readers.lock().unwrap().len(),
-            handle_ttl_secs: settings.io_handle_ttl.as_secs(),
-            sweep_interval_secs: settings.io_sweep_interval.as_secs(),
+            open_handles: self.readers.len(),
+            handle_ttl_secs: self.settings.io_handle_ttl().as_secs(),
+            sweep_interval_secs: self.settings.io_sweep_interval().as_secs(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::io::read::MockVolumeIOReadHandle;
     use super::*;
     use crate::models::volume_kind::VolumeKind;
 
@@ -1334,6 +1379,147 @@ mod tests {
             assert_eq!(
                 v.failure_mask,
                 (VolumeFailureType::Open.value() | VolumeFailureType::Thumb.value()) as i32
+            );
+        }
+    }
+
+    /// 测试用读取实现替身：未声明任何调用期望，读取调用不会被触发。
+    fn reader_stub() -> Arc<dyn VolumeIOReadHandle> {
+        Arc::new(MockVolumeIOReadHandle::new())
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::service::tests::get_and_touch::<用例>`。
+    mod get_and_touch {
+        use super::*;
+
+        #[test]
+        fn hit_refreshes_last_requested_and_returns_same_reader() {
+            let cache = ReaderCache::new();
+            let previous = Instant::now() - Duration::from_secs(30);
+            let reader = reader_stub();
+            cache.entries.lock().unwrap().insert(
+                1,
+                CachedReader {
+                    reader: Arc::clone(&reader),
+                    last_requested: previous,
+                },
+            );
+
+            let got = cache.get_and_touch(1).expect("命中应返回读取实现");
+
+            assert!(Arc::ptr_eq(&got, &reader), "命中应返回同一读取实现");
+            let touched = cache.entries.lock().unwrap();
+            assert!(
+                touched.get(&1).unwrap().last_requested > previous,
+                "命中应刷新最近请求时刻"
+            );
+        }
+
+        #[test]
+        fn miss_returns_none() {
+            let cache = ReaderCache::new();
+            assert!(cache.get_and_touch(1).is_none());
+        }
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::service::tests::sweep_expired::<用例>`。
+    mod sweep_expired {
+        use super::*;
+
+        #[test]
+        fn removes_expired_entries_and_returns_their_ids() {
+            let cache = ReaderCache::new();
+            let now = Instant::now();
+            let ttl = Duration::from_secs(10);
+            {
+                let mut entries = cache.entries.lock().unwrap();
+                entries.insert(
+                    1,
+                    CachedReader {
+                        reader: reader_stub(),
+                        last_requested: now - ttl,
+                    },
+                );
+                entries.insert(
+                    2,
+                    CachedReader {
+                        reader: reader_stub(),
+                        last_requested: now,
+                    },
+                );
+            }
+
+            let removed = cache.sweep_expired(now, ttl);
+
+            assert_eq!(removed, vec![1], "仅在到期时刻（差值等于 TTL）的条目被移除");
+            assert_eq!(cache.len(), 1, "未过期条目保留");
+            assert!(cache.entries.lock().unwrap().contains_key(&2));
+        }
+
+        #[test]
+        fn keeps_unexpired_entries_and_empty_cache_returns_empty() {
+            let cache = ReaderCache::new();
+            let now = Instant::now();
+            let ttl = Duration::from_secs(10);
+            cache.entries.lock().unwrap().insert(
+                1,
+                CachedReader {
+                    reader: reader_stub(),
+                    last_requested: now - ttl + Duration::from_millis(1),
+                },
+            );
+
+            assert!(
+                cache.sweep_expired(now, ttl).is_empty(),
+                "未过期条目不满足移除条件"
+            );
+            assert_eq!(cache.len(), 1);
+            assert!(cache.entries.lock().unwrap().contains_key(&1));
+            assert!(
+                ReaderCache::new().sweep_expired(now, ttl).is_empty(),
+                "空缓存返回空"
+            );
+        }
+    }
+
+    /// 按被测函数归组：测试路径为 `services::volume::service::tests::acquire::<用例>`。
+    mod acquire {
+        use super::*;
+
+        #[tokio::test]
+        async fn second_acquire_for_same_volume_waits_until_first_guard_dropped() {
+            let open_locks = OpenLocks::new();
+            let first = open_locks.acquire(1).await;
+            let waiter = {
+                let open_locks = open_locks.clone();
+                tokio::spawn(async move { open_locks.acquire(1).await })
+            };
+            tokio::task::yield_now().await;
+
+            assert!(
+                !waiter.is_finished(),
+                "同卷第二次获取应被阻塞至首守卫释放"
+            );
+
+            drop(first);
+            let second = waiter.await.expect("等待任务不应 panic");
+            drop(second);
+            assert!(
+                !open_locks.locks.lock().unwrap().contains_key(&1),
+                "守卫 drop 后映射条目应被移除"
+            );
+        }
+
+        #[tokio::test]
+        async fn guard_drop_removes_lock_entry() {
+            let open_locks = OpenLocks::new();
+            let guard = open_locks.acquire(7).await;
+            assert!(open_locks.locks.lock().unwrap().contains_key(&7));
+
+            drop(guard);
+            assert!(
+                !open_locks.locks.lock().unwrap().contains_key(&7),
+                "守卫 drop 后映射条目应被移除"
             );
         }
     }

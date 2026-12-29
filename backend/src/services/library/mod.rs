@@ -16,6 +16,8 @@ mod roots;
 mod scan;
 mod service;
 
+use std::sync::Arc;
+
 use sqlx::SqlitePool;
 
 use crate::db::SyncDatabase;
@@ -25,6 +27,6 @@ pub use service::LibraryService;
 
 /// 构造书库服务：接收数据库连接，并在本模块内构造服务自持的卷事件管理器。
 pub fn init(pool: SqlitePool, sync_db: SyncDatabase) -> LibraryService {
-    let events = VolumeEventManager::new(pool.clone());
+    let events = Arc::new(VolumeEventManager::new(pool.clone()));
     LibraryService::new(pool, sync_db, events)
 }

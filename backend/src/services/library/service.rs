@@ -5,6 +5,8 @@
 //!
 //! 注意：模块职责与对外契约见同模块入口 `mod.rs`。
 
+use std::sync::Arc;
+
 use sqlx::SqlitePool;
 
 use crate::db::SyncDatabase;
@@ -16,7 +18,7 @@ use super::event::VolumeEventManager;
 pub struct LibraryService {
     pub(super) pool: SqlitePool,
     pub(super) sync_db: SyncDatabase,
-    pub(super) events: VolumeEventManager,
+    pub(super) events: Arc<VolumeEventManager>,
 }
 
 impl LibraryService {
@@ -24,7 +26,7 @@ impl LibraryService {
     pub(super) fn new(
         pool: SqlitePool,
         sync_db: SyncDatabase,
-        events: VolumeEventManager,
+        events: Arc<VolumeEventManager>,
     ) -> Self {
         Self {
             pool,
