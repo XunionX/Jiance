@@ -9,7 +9,7 @@
 //! - 平台门控入口：Windows 平台挂载 win_impl 运行桌面运行时（tauri 壳 / 后端子进程 /
 //!   自定义协议处理器 / LL 钩子）
 //! - 非 Windows 平台无桌面运行时（WebView2、LL 钩子均为 Windows 专属设施），仅编译
-//!   纯逻辑模块（storage / logging）供单元测试
+//!   纯逻辑模块（storage / logging / instance）供单元测试
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod storage;
@@ -17,6 +17,10 @@ mod storage;
 /// 桌面壳文件日志（纯逻辑，见 logging.rs；运行时接线在 win_impl）
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logging;
+
+/// 桌面壳实例发现（纯逻辑，见 instance.rs；运行时查询接线在 win_impl）
+#[cfg_attr(not(windows), allow(dead_code))]
+mod instance;
 
 #[cfg(windows)]
 mod win_impl;
