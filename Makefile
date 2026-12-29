@@ -376,7 +376,7 @@ agent-ws-merge:
 		PR_URL=$$(printf "%s" "$$PR_INFO" | cut -d"|" -f3); \
 		if [ "$$PR_MERGED" = "true" ]; then \
 			PR_STATE="MERGED"; \
-		elif [ "$$PR_API_STATE" = "open" ]; then \
+		elif [ "$$PR_API_STATE" = "OPEN" ] || [ "$$PR_API_STATE" = "open" ]; then \
 			PR_STATE="OPEN"; \
 		else \
 			PR_STATE="CLOSED"; \
