@@ -121,7 +121,7 @@ pub async fn run() {
     AppConfig::ensure_dirs()
         .expect("Failed to create data directories (check --data-dir is writable)");
 
-    // 单实例判定：查询本机在跑实例，命中同数据目录则打印其地址并以非 0 退出
+    // 单实例判定：查询本机在跑实例，命中同数据目录则打印其进程号并以非 0 退出
     let own_data_dir = config
         .data_dir()
         .canonicalize()
@@ -131,15 +131,7 @@ pub async fn run() {
         .into_iter()
         .find(|answer| Some(answer.data_dir.as_str()) == own_data_dir.as_deref())
     {
-        let address = existing
-            .addresses
-            .iter()
-            .find(|address| address.starts_with("127.0.0.1:"))
-            .or_else(|| existing.addresses.first());
-        match address {
-            Some(address) => eprintln!("该数据目录已有后端实例在运行：http://{address}"),
-            None => eprintln!("该数据目录已有后端实例在运行"),
-        }
+        eprintln!("该数据目录已有后端实例在运行（pid {}）", existing.pid);
         std::process::exit(1);
     }
 

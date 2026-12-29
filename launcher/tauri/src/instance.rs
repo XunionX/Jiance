@@ -6,7 +6,7 @@
 //!
 //! 能力：
 //! - 实例应答解析：单行 JSON 应答解析为 [`InstanceAnswer`]
-//! - 回环端口提取：从应答地址列表取回环地址 `127.0.0.1:<端口>` 的端口
+//! - 回环端口提取：解析应答地址列表，取回环地址的端口
 //!
 //! 契约：应答字段名即 JSON 键名 `addresses` / `data_dir`；发现接口设计见
 //! `docs/后端启动.md`，桌面壳启动复用行为见 `docs/桌面特殊功能.md`。
@@ -43,12 +43,13 @@ pub fn parse_answer(line: &str) -> Option<InstanceAnswer> {
     })
 }
 
-/// 在应答地址列表中取回环地址 `127.0.0.1:<端口>` 的端口；无回环地址或端口非法
-/// （非数字、超出 u16、为 0）返回 `None`。
+/// 在应答地址列表中取回环地址的端口；无回环地址或端口非法
+/// （地址不可解析、端口为 0）返回 `None`。
 pub fn loopback_port(addresses: &[String]) -> Option<u16> {
     addresses.iter().find_map(|addr| {
-        let port = addr.strip_prefix("127.0.0.1:")?.parse::<u16>().ok()?;
-        (port != 0).then_some(port)
+        let addr = addr.parse::<std::net::SocketAddr>().ok()?;
+        let port = addr.port();
+        (addr.ip().is_loopback() && port != 0).then_some(port)
     })
 }
 
@@ -116,13 +117,21 @@ mod tests {
                 "192.168.1.10:28100".to_owned(),
                 "127.0.0.1:28100".to_owned(),
             ];
+            let other_loopback = vec![
+                "192.168.1.10:28100".to_owned(),
+                "127.0.0.2:28100".to_owned(),
+            ];
 
             assert_eq!(loopback_port(&addresses), Some(28100));
+            assert_eq!(loopback_port(&other_loopback), Some(28100));
         }
 
         #[test]
         fn no_loopback_entry_gives_none() {
-            let addresses = vec!["192.168.1.10:28100".to_owned(), "127.0.0.2:28100".to_owned()];
+            let addresses = vec![
+                "192.168.1.10:28100".to_owned(),
+                "10.0.0.5:28100".to_owned(),
+            ];
 
             assert_eq!(loopback_port(&addresses), None);
             assert_eq!(loopback_port(&[]), None);
@@ -130,7 +139,13 @@ mod tests {
 
         #[test]
         fn invalid_port_gives_none() {
-            for addr in ["127.0.0.1:abc", "127.0.0.1:", "127.0.0.1:70000", "127.0.0.1:0"] {
+            for addr in [
+                "127.0.0.1:abc",
+                "127.0.0.1:",
+                "127.0.0.1:70000",
+                "127.0.0.1:0",
+                "127.0.0.1",
+            ] {
                 assert_eq!(
                     loopback_port(&[addr.to_owned()]),
                     None,

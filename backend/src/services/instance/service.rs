@@ -67,7 +67,8 @@ fn answer_loop(listener: DiscoveryListener, data_dir: PathBuf, port: u16) {
     }
 }
 
-/// 按当前运行态构造本实例应答 JSON：本机 IPv4 地址组与端口拼接、数据目录规范化绝对路径。
+/// 按当前运行态构造本实例应答 JSON：本机 IPv4 地址组与端口拼接、数据目录规范化绝对路径、
+/// 本实例进程号。
 ///
 /// 每次查询重新枚举本机地址组；数据目录无法规范化或不是有效 UTF-8 时不生成应答（返回 `None`）。
 fn current_reply(data_dir: &Path, port: u16) -> Option<String> {
@@ -80,6 +81,7 @@ fn current_reply(data_dir: &Path, port: u16) -> Option<String> {
     let answer = InstanceAnswer {
         addresses: build_addresses(&platform::local_ipv4_addresses(), port),
         data_dir,
+        pid: std::process::id(),
     };
     serde_json::to_string(&answer).ok()
 }

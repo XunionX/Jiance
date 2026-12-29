@@ -41,12 +41,14 @@ mod tests {
 
         #[test]
         fn valid_answer_parses() {
-            let packet = br#"{"addresses":["127.0.0.1:8080"],"data_dir":"/data/jiance"}"#;
+            let packet =
+                br#"{"addresses":["127.0.0.1:8080"],"data_dir":"/data/jiance","pid":12345}"#;
 
             let answer = parse_answer(packet).unwrap();
 
             assert_eq!(answer.addresses, vec!["127.0.0.1:8080"]);
             assert_eq!(answer.data_dir, "/data/jiance");
+            assert_eq!(answer.pid, 12345);
         }
 
         #[test]
