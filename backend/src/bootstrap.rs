@@ -121,6 +121,28 @@ pub async fn run() {
     AppConfig::ensure_dirs()
         .expect("Failed to create data directories (check --data-dir is writable)");
 
+    // 单实例判定：查询本机在跑实例，命中同数据目录则打印其地址并以非 0 退出
+    let own_data_dir = config
+        .data_dir()
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    if let Some(existing) = crate::util::instance::query()
+        .into_iter()
+        .find(|answer| Some(answer.data_dir.as_str()) == own_data_dir.as_deref())
+    {
+        let address = existing
+            .addresses
+            .iter()
+            .find(|address| address.starts_with("127.0.0.1:"))
+            .or_else(|| existing.addresses.first());
+        match address {
+            Some(address) => eprintln!("该数据目录已有后端实例在运行：http://{address}"),
+            None => eprintln!("该数据目录已有后端实例在运行"),
+        }
+        std::process::exit(1);
+    }
+
     // 日志初始化需数据目录就绪：配置文件与日志文件路径均派生自数据目录
     crate::logging::init(config.data_dir());
     log::info!("Data directory: {}", config.data_dir().display());
@@ -337,6 +359,15 @@ pub async fn run() {
     log::info!("Listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let bound_addr = listener
+        .local_addr()
+        .expect("bound TCP listener must have a local address");
+    if let Err(err) =
+        crate::services::instance::init(config.data_dir().to_path_buf()).register(bound_addr.port())
+    {
+        eprintln!("实例发现服务启动失败：{err}");
+        std::process::exit(1);
+    }
     let server = axum::serve(listener, app).with_graceful_shutdown(wait_for_shutdown_signal());
     let server_result = server.await;
     if let Err(err) = cache_service.flush().await {

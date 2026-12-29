@@ -6,6 +6,7 @@
 pub mod browse;
 pub mod compression_cache;
 pub mod dict;
+pub mod instance;
 pub mod label;
 pub mod library_root;
 pub mod model_manager;
