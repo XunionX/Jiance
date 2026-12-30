@@ -25,7 +25,7 @@ description: 本仓库 e2e 的强制规范源（运行门禁与注意事项、�
   - `JIANCE_E2E_MODE=container`：容器模式标记（`e2e-env.ts` 据此判定放行；ws 模式不设置，按工作区路径判定）
   - `JIANCE_DATA_DIR=/tmp/jiance-e2e-data`：容器内隔离数据目录（容器入口以 `--data-dir` 传给后端），`db/jiance.db` 与 `thumbnails/` 均由后端从它派生；`global-teardown.ts` 整目录清理（ws 模式不清理，见下）
   - `JIANCE_FIXTURES_PATH`：基础组根（`e2e/fixtures/groups/base`，由 `global-setup.ts` 写入 env）；共享组布局、mtime 带与链位以 `e2e/fixtures/data/registry.ts` 为单一事实源
-- **单个运行栈内 `workers: 1`**——同栈内用例共享同一后端实例 / 数据库，不能并行；Playwright 分片以文件为粒度，同一 spec 文件只落一个分片。
+- **单个运行栈内 `workers: 1`**——同栈内用例共享同一后端实例 / 数据库，栈内串行；`fullyParallel: true` 使 `--shard` 按**用例级**切分（同一 spec 文件的用例可落不同分片，`beforeAll` / `afterAll` 在每个落到该文件的分片各执行一次）。
 - **后端设置总数固定（当前 6 个）**，修改后需同步 `api.spec.ts` 中的计数断言。
 
 ## 2. 开发与门禁流程（MUST）

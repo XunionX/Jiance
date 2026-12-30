@@ -12,7 +12,8 @@ const { frontendUrl } = resolveE2eEnv();
 
 export default defineConfig({
   testDir: './tests',
-  fullyParallel: false,
+  // 分片按用例级切分（同一 spec 文件的用例可落不同分片）；workers: 1 保持同分片内串行。
+  fullyParallel: true,
   workers: 1,
   retries: 0,
   timeout: 30000,
