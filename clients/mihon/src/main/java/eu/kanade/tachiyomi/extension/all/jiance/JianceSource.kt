@@ -9,12 +9,22 @@ import android.app.AlertDialog
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.InputType
-import android.widget.Button
+import android.view.Gravity
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.Toast
-import androidx.preference.EditTextPreference
+import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -39,7 +49,7 @@ private const val SERVER_ADDRESS_EMPTY_SUMMARY = "尚未配置服务器地址"
 private const val INVALID_SERVER_ADDRESS_MESSAGE = "服务器地址格式无效，请输入以 http:// 或 https:// 开头的地址"
 private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填写服务器地址"
 private const val DISCOVERY_DIALOG_TITLE = "选择服务器"
-private const val DISCOVERY_SCAN_BUTTON_TEXT = "扫描"
+private const val DISCOVERY_SCAN_ICON_DESCRIPTION = "扫描"
 private const val DISCOVERY_EMPTY_MESSAGE = "未发现局域网内的 Jiance 后端"
 private const val DISCOVERY_FAILED_MESSAGE = "发现失败"
 private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
@@ -61,7 +71,7 @@ private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
  * - 生成页列表前探测卷首页缓存：未就绪时按间隔重试探测至就绪，探测失败显式失败。
  * - 每页的 `url` 与 `imageUrl` 均使用 `<baseUrl>/api/volumes/<volumeId>/pages/<index>`。
  * - 空地址在内容操作时显式失败；WebView 地址只返回服务器根地址，不拼接不透明记录键。
- * - 服务发现由地址编辑对话框的扫描按钮手动触发，进行中忽略重复点击；候选只回填输入框，不写配置。
+ * - 服务发现由地址编辑对话框的扫描图标按钮手动触发，进行中忽略重复点击；候选只回填输入框，不写配置。
  *
  * 边界：
  * - 下载由 Mihon 使用同一页列表在本地完成。
@@ -90,23 +100,27 @@ class JianceSource : HttpSource(), ConfigurableSource {
             .trimEnd('/')
 
     /**
-     * 添加服务器地址设置项，点击弹出地址编辑对话框。
+     * 添加服务器地址设置项，点击只弹出地址编辑对话框。
      *
-     * 对话框内可手动输入地址，或点击「扫描」发现局域网后端并把候选地址回填输入框；「确定」时校验并保存，
+     * 对话框内可手动输入地址，或点击扫描图标按钮发现局域网后端并把候选地址回填输入框；「确定」时校验并保存，
      * 空值清空地址，非空值仅接受可解析为 HTTP 或 HTTPS 的地址，非法值通过 Toast 提示并拒绝保存。
      */
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        val addressPreference = EditTextPreference(screen.context).apply {
+        // TachiyomiX 的 compileOnly API 桩缺少带 Context 参数的 Preference 构造器，经反射创建宿主运行时的 androidx.preference.Preference。
+        val addressPreference = Preference::class.java
+            .getConstructor(Context::class.java)
+            .newInstance(screen.context) as Preference
+        addressPreference.apply {
             key = SERVER_ADDRESS_PREFERENCE_KEY
             title = SERVER_ADDRESS_TITLE
             setDefaultValue("")
             summary = baseUrl.ifEmpty {
                 SERVER_ADDRESS_EMPTY_SUMMARY
             }
-        }
-        addressPreference.setOnPreferenceClickListener {
-            showServerAddressDialog(screen.context, addressPreference)
-            true
+            setOnPreferenceClickListener { preference ->
+                showServerAddressDialog(screen.context, preference)
+                true
+            }
         }
         screen.addPreference(addressPreference)
     }
@@ -114,10 +128,10 @@ class JianceSource : HttpSource(), ConfigurableSource {
     /**
      * 弹出服务器地址编辑对话框。
      *
-     * 输入框预填当前地址，右侧「扫描」按钮触发服务发现并把选中候选回填输入框；
+     * 输入框预填当前地址，右侧扫描图标按钮触发服务发现并把选中候选回填输入框；
      * 「确定」经校验后保存并关闭对话框，非法输入不关闭；「取消」直接关闭，不保存。
      */
-    private fun showServerAddressDialog(context: Context, addressPreference: EditTextPreference) {
+    private fun showServerAddressDialog(context: Context, addressPreference: Preference) {
         val input = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(baseUrl)
@@ -127,14 +141,31 @@ class JianceSource : HttpSource(), ConfigurableSource {
                 1f,
             )
         }
-        val scanButton = Button(context).apply {
-            text = DISCOVERY_SCAN_BUTTON_TEXT
+        val density = context.resources.displayMetrics.density
+        val scanButtonSize = (44f * density).toInt()
+        val scanButton = ImageButton(context).apply {
+            layoutParams = LinearLayout.LayoutParams(scanButtonSize, scanButtonSize).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            minimumWidth = scanButtonSize
+            minimumHeight = scanButtonSize
+            setImageDrawable(buildScanFrameDrawable(context))
+            background = buildScanButtonBackground(context)
+            contentDescription = DISCOVERY_SCAN_ICON_DESCRIPTION
             setOnClickListener {
                 startDiscovery(context, input)
             }
         }
+        val contentPaddingHorizontal = (24f * density).toInt()
+        val contentPaddingVertical = (20f * density).toInt()
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
+            setPadding(
+                contentPaddingHorizontal,
+                contentPaddingVertical,
+                contentPaddingHorizontal,
+                contentPaddingVertical,
+            )
             addView(input)
             addView(scanButton)
         }
@@ -310,7 +341,7 @@ class JianceSource : HttpSource(), ConfigurableSource {
      */
     private fun confirmServerAddress(
         rawAddress: String,
-        addressPreference: EditTextPreference,
+        addressPreference: Preference,
         dialog: AlertDialog,
     ) {
         val address = rawAddress.trim().trimEnd('/')
@@ -329,4 +360,105 @@ class JianceSource : HttpSource(), ConfigurableSource {
         }
         dialog.dismiss()
     }
+}
+
+/**
+ * 扫描框图标：取景框四角与中间水平扫描线，颜色由调用方按主题解析传入。
+ */
+private class ScanFrameDrawable(private val color: Int, private val intrinsicSizePx: Int) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.FILL
+    }
+
+    override fun getIntrinsicWidth(): Int = intrinsicSizePx
+
+    override fun getIntrinsicHeight(): Int = intrinsicSizePx
+
+    override fun draw(canvas: Canvas) {
+        val bounds = bounds
+        val side = minOf(bounds.width(), bounds.height()).toFloat() / 2f
+        if (side <= 0f) return
+        val originX = bounds.left + (bounds.width() - side) / 2f
+        val originY = bounds.top + (bounds.height() - side) / 2f
+        val unit = side / 24f
+        fun bar(left: Float, top: Float, right: Float, bottom: Float) {
+            canvas.drawRect(
+                originX + left * unit,
+                originY + top * unit,
+                originX + right * unit,
+                originY + bottom * unit,
+                paint,
+            )
+        }
+        // 左上角
+        bar(3f, 3f, 8f, 5f)
+        bar(3f, 5f, 5f, 8f)
+        // 右上角
+        bar(16f, 3f, 21f, 5f)
+        bar(19f, 5f, 21f, 8f)
+        // 左下角
+        bar(3f, 16f, 5f, 21f)
+        bar(5f, 19f, 8f, 21f)
+        // 右下角
+        bar(19f, 16f, 21f, 21f)
+        bar(16f, 19f, 19f, 21f)
+        // 中间扫描线
+        bar(4f, 11f, 20f, 13f)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/**
+ * 按当前主题解析图标颜色，构建扫描框图标。
+ */
+private fun buildScanFrameDrawable(context: Context): Drawable {
+    val density = context.resources.displayMetrics.density
+    val styledAttributes = context.obtainStyledAttributes(
+        intArrayOf(android.R.attr.colorControlNormal),
+    )
+    val color = try {
+        styledAttributes.getColor(0, Color.GRAY)
+    } finally {
+        styledAttributes.recycle()
+    }
+    return ScanFrameDrawable(color, (24f * density).toInt())
+}
+
+/**
+ * 按当前主题解析颜色，构建带按下反馈的轻微圆角按钮背景。
+ */
+private fun buildScanButtonBackground(context: Context): Drawable {
+    val density = context.resources.displayMetrics.density
+    val styledAttributes = context.obtainStyledAttributes(
+        intArrayOf(
+            android.R.attr.colorButtonNormal,
+            android.R.attr.colorControlHighlight,
+        ),
+    )
+    val backgroundColor = styledAttributes.getColor(0, Color.GRAY)
+    val rippleColor = styledAttributes.getColor(1, Color.GRAY)
+    styledAttributes.recycle()
+    val radius = 8f * density
+    val backgroundDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(backgroundColor)
+        setCornerRadius(radius)
+    }
+    val maskDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(Color.WHITE)
+        setCornerRadius(radius)
+    }
+    return RippleDrawable(ColorStateList.valueOf(rippleColor), backgroundDrawable, maskDrawable)
 }
