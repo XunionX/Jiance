@@ -565,9 +565,13 @@ test:
 	case "$$SHARDS" in ""|*[!0-9]*) echo "错误: TEST_SHARDS 必须为正整数（当前值: $${SHARDS:-空}）" >&2; exit 1;; esac; \
 	if [ "$$SHARDS" -le 0 ]; then echo "错误: TEST_SHARDS 必须为正整数（当前值: $$SHARDS）" >&2; exit 1; fi; \
 	SHARDS=$$((10#$$SHARDS)); \
+	OUT=$$(mktemp -d) || exit 1; \
+	trap "rm -rf $$OUT" EXIT; \
+	set -o pipefail; \
+	docker run --rm -v "$$OUT:/e2e-shard-out" --entrypoint node $(JIANCE_E2E_IMAGE) /e2e/shard-plan.mjs --out /e2e-shard-out --shards $$SHARDS 2>&1 | sed -u "s#^#[plan] #" || { echo "错误: 分片计划阶段失败" >&2; exit 1; }; \
 	PIDS=(); \
 	for ((i=1; i<=$$SHARDS; i++)); do \
-		( set -o pipefail; docker run --rm $(JIANCE_E2E_IMAGE) --shard=$$i/$$SHARDS 2>&1 | sed -u "s#^#[shard $$i/$$SHARDS] #" ) & \
+		( set -o pipefail; docker run --rm -v "$$OUT:/e2e-shard:ro" $(JIANCE_E2E_IMAGE) --test-list /e2e-shard/shard-$$i.txt 2>&1 | sed -u "s#^#[shard $$i/$$SHARDS] #" ) & \
 		PIDS+=($$!); \
 	done; \
 	FAILED=(); \
