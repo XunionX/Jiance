@@ -5,8 +5,8 @@
 
 package eu.kanade.tachiyomi.extension.all.jiance
 
-import android.app.AlertDialog
 import android.app.Application
+import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
@@ -15,14 +15,19 @@ import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.InputType
 import android.view.Gravity
+import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
@@ -132,54 +137,105 @@ class JianceSource : HttpSource(), ConfigurableSource {
      * 「确定」经校验后保存并关闭对话框，非法输入不关闭；「取消」直接关闭，不保存。
      */
     private fun showServerAddressDialog(context: Context, addressPreference: Preference) {
+        val density = context.resources.displayMetrics.density
+        val (dialog, surface) = createSurfaceDialog(context)
+        surface.addView(buildDialogTitle(context, SERVER_ADDRESS_TITLE))
+
+        val textColor = resolveThemeColor(context, android.R.attr.textColorPrimary, Color.BLACK)
+        val outlineColor = resolveThemeColor(context, android.R.attr.colorControlNormal, Color.GRAY)
         val input = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(baseUrl)
+            setSelection(text.length)
+            textSize = 16f
+            setTextColor(textColor)
+            minHeight = (48f * density).toInt()
+            setPadding(
+                (14f * density).toInt(),
+                (12f * density).toInt(),
+                (14f * density).toInt(),
+                (12f * density).toInt(),
+            )
+            background = roundedRectBackground(
+                Color.TRANSPARENT,
+                8f * density,
+                strokeWidthPx = maxOf(1, (1.5f * density).toInt()),
+                strokeColor = outlineColor,
+            )
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 1f,
-            )
+            ).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
         }
-        val density = context.resources.displayMetrics.density
         val scanButtonSize = (44f * density).toInt()
+        val rippleColor = resolveThemeColor(context, android.R.attr.colorControlHighlight, Color.GRAY)
+        val scanButtonFillColor = resolveThemeColor(context, android.R.attr.colorButtonNormal, Color.DKGRAY)
         val scanButton = ImageButton(context).apply {
             layoutParams = LinearLayout.LayoutParams(scanButtonSize, scanButtonSize).apply {
                 gravity = Gravity.CENTER_VERTICAL
+                marginStart = (12f * density).toInt()
             }
             minimumWidth = scanButtonSize
             minimumHeight = scanButtonSize
+            setPadding(0, 0, 0, 0)
             setImageDrawable(buildScanFrameDrawable(context))
-            background = buildScanButtonBackground(context)
+            background = rippleBackground(
+                rippleColor,
+                roundedRectBackground(scanButtonFillColor, scanButtonSize / 2f),
+                scanButtonSize / 2f,
+            )
             contentDescription = DISCOVERY_SCAN_ICON_DESCRIPTION
             setOnClickListener {
                 startDiscovery(context, input)
             }
         }
-        val contentPaddingHorizontal = (24f * density).toInt()
-        val contentPaddingVertical = (20f * density).toInt()
-        val content = LinearLayout(context).apply {
+        val inputRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(
-                contentPaddingHorizontal,
-                contentPaddingVertical,
-                contentPaddingHorizontal,
-                contentPaddingVertical,
-            )
             addView(input)
             addView(scanButton)
         }
-        val dialog = AlertDialog.Builder(context)
-            .setTitle(SERVER_ADDRESS_TITLE)
-            .setView(content)
-            .setPositiveButton("确定", null)
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        surface.addView(
+            inputRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        val cancelButton = buildTextButton(context, "取消").apply {
+            setOnClickListener { dialog.dismiss() }
+        }
+        val confirmButton = buildTextButton(context, "确定").apply {
+            setOnClickListener {
                 confirmServerAddress(input.text.toString(), addressPreference, dialog)
             }
         }
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(cancelButton)
+            addView(
+                confirmButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = (8f * density).toInt()
+                },
+            )
+        }
+        surface.addView(
+            actionRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = (12f * density).toInt()
+            },
+        )
         dialog.show()
     }
 
@@ -323,12 +379,17 @@ class JianceSource : HttpSource(), ConfigurableSource {
                         Toast.LENGTH_LONG,
                     ).show()
                 } else {
-                    AlertDialog.Builder(context)
-                        .setTitle(DISCOVERY_DIALOG_TITLE)
-                        .setItems(candidates.toTypedArray()) { _, index ->
-                            input.setText(candidates[index])
+                    val (dialog, surface) = createSurfaceDialog(context)
+                    surface.addView(buildDialogTitle(context, DISCOVERY_DIALOG_TITLE))
+                    candidates.forEach { candidate ->
+                        val item = buildCandidateItem(context, candidate)
+                        item.setOnClickListener {
+                            input.setText(candidate)
+                            dialog.dismiss()
                         }
-                        .show()
+                        surface.addView(item)
+                    }
+                    dialog.show()
                 }
             }
         }
@@ -342,7 +403,7 @@ class JianceSource : HttpSource(), ConfigurableSource {
     private fun confirmServerAddress(
         rawAddress: String,
         addressPreference: Preference,
-        dialog: AlertDialog,
+        dialog: Dialog,
     ) {
         val address = rawAddress.trim().trimEnd('/')
         val isValid = address.isEmpty() || runCatching { address.toHttpUrl() }.isSuccess
@@ -436,29 +497,144 @@ private fun buildScanFrameDrawable(context: Context): Drawable {
 }
 
 /**
- * 按当前主题解析颜色，构建带按下反馈的轻微圆角按钮背景。
+ * 创建对话框，返回对话框与其内容容器。
  */
-private fun buildScanButtonBackground(context: Context): Drawable {
+private fun createSurfaceDialog(context: Context): Pair<Dialog, LinearLayout> {
     val density = context.resources.displayMetrics.density
-    val styledAttributes = context.obtainStyledAttributes(
-        intArrayOf(
-            android.R.attr.colorButtonNormal,
-            android.R.attr.colorControlHighlight,
+    val edgeMargin = (24f * density).toInt()
+    val surfaceColor = resolveThemeColor(context, android.R.attr.colorBackgroundFloating, Color.DKGRAY)
+    val surface = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(
+            (24f * density).toInt(),
+            (20f * density).toInt(),
+            (24f * density).toInt(),
+            (20f * density).toInt(),
+        )
+        background = roundedRectBackground(surfaceColor, 24f * density)
+        elevation = 6f * density
+    }
+    val outer = FrameLayout(context).apply {
+        setPadding(edgeMargin, edgeMargin, edgeMargin, edgeMargin)
+    }
+    outer.addView(
+        surface,
+        FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
         ),
     )
-    val backgroundColor = styledAttributes.getColor(0, Color.GRAY)
-    val rippleColor = styledAttributes.getColor(1, Color.GRAY)
-    styledAttributes.recycle()
-    val radius = 8f * density
-    val backgroundDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        setColor(backgroundColor)
-        setCornerRadius(radius)
+    val dialog = Dialog(context)
+    dialog.setContentView(outer)
+    dialog.window?.apply {
+        setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+        )
     }
-    val maskDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        setColor(Color.WHITE)
-        setCornerRadius(radius)
+    return dialog to surface
+}
+
+private fun buildDialogTitle(context: Context, title: String): TextView {
+    val density = context.resources.displayMetrics.density
+    val textColor = resolveThemeColor(context, android.R.attr.textColorPrimary, Color.BLACK)
+    return TextView(context).apply {
+        text = title
+        textSize = 22f
+        setTextColor(textColor)
+        setTypeface(typeface, Typeface.BOLD)
+        setLineSpacing(0f, 1.15f)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            bottomMargin = (16f * density).toInt()
+        }
     }
-    return RippleDrawable(ColorStateList.valueOf(rippleColor), backgroundDrawable, maskDrawable)
+}
+
+private fun buildTextButton(context: Context, label: String): TextView {
+    val density = context.resources.displayMetrics.density
+    val accentColor = resolveThemeColor(context, android.R.attr.colorAccent, Color.BLUE)
+    val rippleColor = resolveThemeColor(context, android.R.attr.colorControlHighlight, Color.GRAY)
+    return TextView(context).apply {
+        text = label
+        textSize = 14f
+        setTextColor(accentColor)
+        gravity = Gravity.CENTER
+        setPadding(
+            (16f * density).toInt(),
+            (10f * density).toInt(),
+            (16f * density).toInt(),
+            (10f * density).toInt(),
+        )
+        background = rippleBackground(rippleColor, null, 20f * density)
+    }
+}
+
+private fun buildCandidateItem(context: Context, candidate: String): TextView {
+    val density = context.resources.displayMetrics.density
+    val textColor = resolveThemeColor(context, android.R.attr.textColorPrimary, Color.BLACK)
+    val rippleColor = resolveThemeColor(context, android.R.attr.colorControlHighlight, Color.GRAY)
+    return TextView(context).apply {
+        text = candidate
+        textSize = 15f
+        setTextColor(textColor)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(
+            (12f * density).toInt(),
+            (14f * density).toInt(),
+            (12f * density).toInt(),
+            (14f * density).toInt(),
+        )
+        background = rippleBackground(rippleColor, null, 12f * density)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        )
+    }
+}
+
+/**
+ * 解析当前主题的颜色属性，属性缺失时取兜底值。
+ */
+private fun resolveThemeColor(context: Context, attr: Int, fallback: Int): Int {
+    val styledAttributes = context.obtainStyledAttributes(intArrayOf(attr))
+    return try {
+        styledAttributes.getColor(0, fallback)
+    } finally {
+        styledAttributes.recycle()
+    }
+}
+
+/**
+ * 构建纯色圆角矩形背景，可附加细描边。
+ */
+private fun roundedRectBackground(
+    color: Int,
+    radiusPx: Float,
+    strokeWidthPx: Int = 0,
+    strokeColor: Int = Color.TRANSPARENT,
+): GradientDrawable {
+    return GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(color)
+        cornerRadius = radiusPx
+        if (strokeWidthPx > 0) {
+            setStroke(strokeWidthPx, strokeColor)
+        }
+    }
+}
+
+/**
+ * 构建带圆角遮罩的涟漪背景；内容为空时只保留按下反馈。
+ */
+private fun rippleBackground(
+    rippleColor: Int,
+    content: Drawable?,
+    radiusPx: Float,
+): RippleDrawable {
+    val mask = roundedRectBackground(Color.WHITE, radiusPx)
+    return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
 }
