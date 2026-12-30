@@ -323,6 +323,16 @@ test.describe('监控数据与降级', () => {
     const path = require('path');
     const probeRoot = path.join(DATA_DIR, 'e2e-io-probe-root');
     let probeRootId: number | null = null;
+
+    // 冻结 IO 句柄 TTL 至上限，避免前序用例遗留句柄在测试窗口内被扫除导致基线下降
+    const ioCacheRes = await request.get(`${BASE_URL}/api/monitoring/io-cache`);
+    expect(ioCacheRes.status()).toBe(200);
+    const originalTtl: number = (await ioCacheRes.json()).handle_ttl_secs;
+    const freezeRes = await request.patch(`${BASE_URL}/api/settings`, {
+      data: { 'volume.io_handle_ttl_secs': '3600' },
+    });
+    expect(freezeRes.ok()).toBeTruthy();
+
     try {
       // 构造一个未被画廊缩略图打开的临时卷（mtime 1990 排列表末尾）。同内容指纹去重生效后
       // 同内容 zip 副本会被折叠，故用内容唯一的 folder 卷；目录名 io_probe_volume 即 display_title
@@ -366,6 +376,14 @@ test.describe('监控数据与降级', () => {
       if (probeRootId !== null) {
         await request.delete(`${BASE_URL}/api/library-roots/${probeRootId}`);
       }
+      // 恢复原 TTL：PATCH 必发；soft 断言失败不掩盖用例主体错误
+      const restoreRes = await request.patch(`${BASE_URL}/api/settings`, {
+        data: { 'volume.io_handle_ttl_secs': String(originalTtl) },
+      });
+      expect.soft(restoreRes.ok(), 'TTL 恢复 PATCH 应成功').toBeTruthy();
+      const restoredRes = await request.get(`${BASE_URL}/api/monitoring/io-cache`);
+      expect.soft(restoredRes.status(), '恢复后 io 缓存统计应可读取').toBe(200);
+      expect.soft((await restoredRes.json()).handle_ttl_secs, '用例结束 TTL 应恢复为原值').toBe(originalTtl);
     }
   });
 
