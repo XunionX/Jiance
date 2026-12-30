@@ -5,12 +5,14 @@
 
 package eu.kanade.tachiyomi.extension.all.jiance
 
+import android.app.AlertDialog
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import android.text.InputType
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -20,7 +22,11 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -30,6 +36,12 @@ private const val SERVER_ADDRESS_TITLE = "服务器地址"
 private const val SERVER_ADDRESS_EMPTY_SUMMARY = "尚未配置服务器地址"
 private const val INVALID_SERVER_ADDRESS_MESSAGE = "服务器地址格式无效，请输入以 http:// 或 https:// 开头的地址"
 private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填写服务器地址"
+private const val DISCOVERY_TITLE = "发现局域网服务器"
+private const val DISCOVERY_SUMMARY = "搜索局域网内的 Jiance 后端并选择服务器地址"
+private const val DISCOVERY_DIALOG_TITLE = "选择服务器"
+private const val DISCOVERY_EMPTY_MESSAGE = "未发现局域网内的 Jiance 后端"
+private const val DISCOVERY_FAILED_MESSAGE = "发现失败"
+private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
 
 /**
  * Jiance 的 Mihon 在线漫画源。
@@ -40,6 +52,7 @@ private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填
  * - 生成页列表前确保卷压缩缓存就绪，未就绪时按间隔重试探测至就绪。
  * - 按章节 memo 生成 0 基页列表与图片地址。
  * - 保存并校验服务器地址。
+ * - 手动发起局域网服务发现并写入选中的候选地址。
  *
  * 契约：
  * - 地址保存于当前 Source 私有的 `source_<id>` SharedPreferences，键为 `server_address`。
@@ -47,10 +60,12 @@ private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填
  * - 生成页列表前探测卷首页缓存：未就绪时按间隔重试探测至就绪，探测失败显式失败。
  * - 每页的 `url` 与 `imageUrl` 均使用 `<baseUrl>/api/volumes/<volumeId>/pages/<index>`。
  * - 空地址在内容操作时显式失败；WebView 地址只返回服务器根地址，不拼接不透明记录键。
+ * - 服务发现由设置页入口手动触发，进行中忽略重复点击，只写入选中的候选地址。
  *
  * 边界：
  * - 下载由 Mihon 使用同一页列表在本地完成。
  * - 阅读进度由 Mihon 本地管理。
+ * - 服务发现不持久化发现状态，不验证候选地址的可达性。
  */
 class JianceSource : HttpSource(), ConfigurableSource {
 
@@ -65,6 +80,8 @@ class JianceSource : HttpSource(), ConfigurableSource {
     }
     private val api: JianceApi by lazy { JianceApi(client) }
 
+    private var discoveryInProgress: Boolean = false
+
     override val baseUrl: String
         get() = preferences.getString(SERVER_ADDRESS_PREFERENCE_KEY, null)
             .orEmpty()
@@ -72,9 +89,10 @@ class JianceSource : HttpSource(), ConfigurableSource {
             .trimEnd('/')
 
     /**
-     * 添加服务器地址设置。
+     * 添加服务器地址与局域网服务发现设置。
      *
      * 空值清空地址；非空值仅接受可解析为 HTTP 或 HTTPS 的地址，非法值通过 Toast 提示并拒绝保存。
+     * 「发现局域网服务器」点击后异步搜索局域网后端，并把选中的候选地址写入服务器地址配置。
      */
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val addressPreference = EditTextPreference(screen.context).apply {
@@ -107,6 +125,20 @@ class JianceSource : HttpSource(), ConfigurableSource {
             }
         }
         screen.addPreference(addressPreference)
+
+        // TachiyomiX 的 compileOnly API 桩缺少带 Context 参数的 Preference 构造器，经反射创建宿主运行时的 androidx.preference.Preference。
+        val discoveryPreference = Preference::class.java
+            .getConstructor(Context::class.java)
+            .newInstance(screen.context) as Preference
+        discoveryPreference.apply {
+            title = DISCOVERY_TITLE
+            summary = DISCOVERY_SUMMARY
+            setOnPreferenceClickListener {
+                startDiscovery(screen.context, addressPreference)
+                true
+            }
+        }
+        screen.addPreference(discoveryPreference)
     }
 
     /**
@@ -213,5 +245,57 @@ class JianceSource : HttpSource(), ConfigurableSource {
         return baseUrl.ifEmpty {
             throw IllegalStateException(SERVER_ADDRESS_REQUIRED_MESSAGE)
         }
+    }
+
+    /**
+     * 异步发起局域网服务发现并把结果呈现到主线程。
+     *
+     * 发现进行中忽略本次调用；无候选或失败时 Toast 显式提示，有候选时弹出候选选择对话框。
+     */
+    private fun startDiscovery(hostContext: Context, addressPreference: EditTextPreference) {
+        if (discoveryInProgress) return
+        discoveryInProgress = true
+        CoroutineScope(Dispatchers.IO).launch {
+            val candidates = try {
+                discoverJianceServers()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    discoveryInProgress = false
+                    val reason = e.message?.trim().orEmpty()
+                    val detail = reason.ifEmpty { DISCOVERY_UNKNOWN_ERROR_MESSAGE }
+                    Toast.makeText(
+                        hostContext,
+                        "$DISCOVERY_FAILED_MESSAGE：$detail",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                discoveryInProgress = false
+                if (candidates.isEmpty()) {
+                    Toast.makeText(
+                        hostContext,
+                        DISCOVERY_EMPTY_MESSAGE,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    AlertDialog.Builder(hostContext)
+                        .setTitle(DISCOVERY_DIALOG_TITLE)
+                        .setItems(candidates.toTypedArray()) { _, index ->
+                            saveServerAddress(candidates[index], addressPreference)
+                        }
+                        .show()
+                }
+            }
+        }
+    }
+
+    /**
+     * 把选中的候选地址写入 `server_address` 并更新设置项摘要。
+     */
+    private fun saveServerAddress(address: String, addressPreference: EditTextPreference) {
+        preferences.edit().putString(SERVER_ADDRESS_PREFERENCE_KEY, address).apply()
+        addressPreference.summary = address
     }
 }
