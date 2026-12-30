@@ -10,9 +10,11 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import android.text.InputType
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.preference.EditTextPreference
-import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -36,9 +38,8 @@ private const val SERVER_ADDRESS_TITLE = "服务器地址"
 private const val SERVER_ADDRESS_EMPTY_SUMMARY = "尚未配置服务器地址"
 private const val INVALID_SERVER_ADDRESS_MESSAGE = "服务器地址格式无效，请输入以 http:// 或 https:// 开头的地址"
 private const val SERVER_ADDRESS_REQUIRED_MESSAGE = "请先在扩展设置中填写服务器地址"
-private const val DISCOVERY_TITLE = "发现局域网服务器"
-private const val DISCOVERY_SUMMARY = "搜索局域网内的 Jiance 后端并选择服务器地址"
 private const val DISCOVERY_DIALOG_TITLE = "选择服务器"
+private const val DISCOVERY_SCAN_BUTTON_TEXT = "扫描"
 private const val DISCOVERY_EMPTY_MESSAGE = "未发现局域网内的 Jiance 后端"
 private const val DISCOVERY_FAILED_MESSAGE = "发现失败"
 private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
@@ -52,7 +53,7 @@ private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
  * - 生成页列表前确保卷压缩缓存就绪，未就绪时按间隔重试探测至就绪。
  * - 按章节 memo 生成 0 基页列表与图片地址。
  * - 保存并校验服务器地址。
- * - 手动发起局域网服务发现并写入选中的候选地址。
+ * - 在服务器地址编辑对话框内扫描发现局域网后端并把候选地址回填输入框。
  *
  * 契约：
  * - 地址保存于当前 Source 私有的 `source_<id>` SharedPreferences，键为 `server_address`。
@@ -60,7 +61,7 @@ private const val DISCOVERY_UNKNOWN_ERROR_MESSAGE = "未知错误"
  * - 生成页列表前探测卷首页缓存：未就绪时按间隔重试探测至就绪，探测失败显式失败。
  * - 每页的 `url` 与 `imageUrl` 均使用 `<baseUrl>/api/volumes/<volumeId>/pages/<index>`。
  * - 空地址在内容操作时显式失败；WebView 地址只返回服务器根地址，不拼接不透明记录键。
- * - 服务发现由设置页入口手动触发，进行中忽略重复点击，只写入选中的候选地址。
+ * - 服务发现由地址编辑对话框的扫描按钮手动触发，进行中忽略重复点击；候选只回填输入框，不写配置。
  *
  * 边界：
  * - 下载由 Mihon 使用同一页列表在本地完成。
@@ -89,56 +90,66 @@ class JianceSource : HttpSource(), ConfigurableSource {
             .trimEnd('/')
 
     /**
-     * 添加服务器地址与局域网服务发现设置。
+     * 添加服务器地址设置项，点击弹出地址编辑对话框。
      *
-     * 空值清空地址；非空值仅接受可解析为 HTTP 或 HTTPS 的地址，非法值通过 Toast 提示并拒绝保存。
-     * 「发现局域网服务器」点击后异步搜索局域网后端，并把选中的候选地址写入服务器地址配置。
+     * 对话框内可手动输入地址，或点击「扫描」发现局域网后端并把候选地址回填输入框；「确定」时校验并保存，
+     * 空值清空地址，非空值仅接受可解析为 HTTP 或 HTTPS 的地址，非法值通过 Toast 提示并拒绝保存。
      */
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val addressPreference = EditTextPreference(screen.context).apply {
             key = SERVER_ADDRESS_PREFERENCE_KEY
             title = SERVER_ADDRESS_TITLE
-            dialogTitle = SERVER_ADDRESS_TITLE
             setDefaultValue("")
             summary = baseUrl.ifEmpty {
                 SERVER_ADDRESS_EMPTY_SUMMARY
             }
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val address = (newValue as String).trim().trimEnd('/')
-                val isValid = address.isEmpty() || runCatching { address.toHttpUrl() }.isSuccess
-                if (!isValid) {
-                    Toast.makeText(
-                        screen.context,
-                        INVALID_SERVER_ADDRESS_MESSAGE,
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    false
-                } else {
-                    preference.summary = address.ifEmpty {
-                        SERVER_ADDRESS_EMPTY_SUMMARY
-                    }
-                    true
-                }
-            }
+        }
+        addressPreference.setOnPreferenceClickListener {
+            showServerAddressDialog(screen.context, addressPreference)
+            true
         }
         screen.addPreference(addressPreference)
+    }
 
-        // TachiyomiX 的 compileOnly API 桩缺少带 Context 参数的 Preference 构造器，经反射创建宿主运行时的 androidx.preference.Preference。
-        val discoveryPreference = Preference::class.java
-            .getConstructor(Context::class.java)
-            .newInstance(screen.context) as Preference
-        discoveryPreference.apply {
-            title = DISCOVERY_TITLE
-            summary = DISCOVERY_SUMMARY
-            setOnPreferenceClickListener {
-                startDiscovery(screen.context, addressPreference)
-                true
+    /**
+     * 弹出服务器地址编辑对话框。
+     *
+     * 输入框预填当前地址，右侧「扫描」按钮触发服务发现并把选中候选回填输入框；
+     * 「确定」经校验后保存并关闭对话框，非法输入不关闭；「取消」直接关闭，不保存。
+     */
+    private fun showServerAddressDialog(context: Context, addressPreference: EditTextPreference) {
+        val input = EditText(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(baseUrl)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        val scanButton = Button(context).apply {
+            text = DISCOVERY_SCAN_BUTTON_TEXT
+            setOnClickListener {
+                startDiscovery(context, input)
             }
         }
-        screen.addPreference(discoveryPreference)
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(input)
+            addView(scanButton)
+        }
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(SERVER_ADDRESS_TITLE)
+            .setView(content)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                confirmServerAddress(input.text.toString(), addressPreference, dialog)
+            }
+        }
+        dialog.show()
     }
 
     /**
@@ -250,9 +261,10 @@ class JianceSource : HttpSource(), ConfigurableSource {
     /**
      * 异步发起局域网服务发现并把结果呈现到主线程。
      *
-     * 发现进行中忽略本次调用；无候选或失败时 Toast 显式提示，有候选时弹出候选选择对话框。
+     * 发现进行中忽略本次调用；无候选或失败时 Toast 显式提示，有候选时弹出候选选择对话框，
+     * 选中候选只把地址回填到输入框，不写配置、不改摘要、不关闭地址编辑对话框。
      */
-    private fun startDiscovery(hostContext: Context, addressPreference: EditTextPreference) {
+    private fun startDiscovery(context: Context, input: EditText) {
         if (discoveryInProgress) return
         discoveryInProgress = true
         CoroutineScope(Dispatchers.IO).launch {
@@ -264,7 +276,7 @@ class JianceSource : HttpSource(), ConfigurableSource {
                     val reason = e.message?.trim().orEmpty()
                     val detail = reason.ifEmpty { DISCOVERY_UNKNOWN_ERROR_MESSAGE }
                     Toast.makeText(
-                        hostContext,
+                        context,
                         "$DISCOVERY_FAILED_MESSAGE：$detail",
                         Toast.LENGTH_LONG,
                     ).show()
@@ -275,15 +287,15 @@ class JianceSource : HttpSource(), ConfigurableSource {
                 discoveryInProgress = false
                 if (candidates.isEmpty()) {
                     Toast.makeText(
-                        hostContext,
+                        context,
                         DISCOVERY_EMPTY_MESSAGE,
                         Toast.LENGTH_LONG,
                     ).show()
                 } else {
-                    AlertDialog.Builder(hostContext)
+                    AlertDialog.Builder(context)
                         .setTitle(DISCOVERY_DIALOG_TITLE)
                         .setItems(candidates.toTypedArray()) { _, index ->
-                            saveServerAddress(candidates[index], addressPreference)
+                            input.setText(candidates[index])
                         }
                         .show()
                 }
@@ -292,10 +304,29 @@ class JianceSource : HttpSource(), ConfigurableSource {
     }
 
     /**
-     * 把选中的候选地址写入 `server_address` 并更新设置项摘要。
+     * 校验地址编辑对话框输入并保存：空值写入空串，非空值须可解析为 HTTP 或 HTTPS 地址。
+     *
+     * 合法时写入 `server_address`、更新设置项摘要并关闭对话框；非法时 Toast 提示，不保存、不更新摘要、不关闭对话框。
      */
-    private fun saveServerAddress(address: String, addressPreference: EditTextPreference) {
+    private fun confirmServerAddress(
+        rawAddress: String,
+        addressPreference: EditTextPreference,
+        dialog: AlertDialog,
+    ) {
+        val address = rawAddress.trim().trimEnd('/')
+        val isValid = address.isEmpty() || runCatching { address.toHttpUrl() }.isSuccess
+        if (!isValid) {
+            Toast.makeText(
+                dialog.context,
+                INVALID_SERVER_ADDRESS_MESSAGE,
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
         preferences.edit().putString(SERVER_ADDRESS_PREFERENCE_KEY, address).apply()
-        addressPreference.summary = address
+        addressPreference.summary = address.ifEmpty {
+            SERVER_ADDRESS_EMPTY_SUMMARY
+        }
+        dialog.dismiss()
     }
 }
