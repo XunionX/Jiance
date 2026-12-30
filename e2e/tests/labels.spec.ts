@@ -43,8 +43,6 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.describe('Labels API', () => {
-  let createdId: number;
-
   test('正常 - 查询 labels 应返回数组', async ({ request }) => {
     const response = await request.get(`${BASE_URL}/api/labels`);
     expect(response.ok()).toBeTruthy();
@@ -80,47 +78,85 @@ test.describe('Labels API', () => {
     const res = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-test' } });
     expect(res.ok()).toBeTruthy();
     const label = await res.json();
-    expect(label.name).toBe('e2e-test');
-    expect(label.type).toBe('manual');
-    expect(label.disabled).toBe(false);
-    createdId = label.id;
+    try {
+      expect(label.name).toBe('e2e-test');
+      expect(label.type).toBe('manual');
+      expect(label.disabled).toBe(false);
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${label.id}`);
+    }
   });
 
   test('正常 - 重命名 manual 标签应返回新名称', async ({ request }) => {
-    const res = await request.put(`${BASE_URL}/api/labels/${createdId}/rename`, { data: { name: 'e2e-renamed' } });
-    expect(res.ok()).toBeTruthy();
-    const label = await res.json();
-    expect(label.name).toBe('e2e-renamed');
+    const created = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-rename-src' } });
+    expect(created.ok()).toBeTruthy();
+    const target = await created.json();
+    try {
+      const res = await request.put(`${BASE_URL}/api/labels/${target.id}/rename`, { data: { name: 'e2e-renamed' } });
+      expect(res.ok()).toBeTruthy();
+      const label = await res.json();
+      expect(label.name).toBe('e2e-renamed');
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+    }
   });
 
   test('异常 - 重命名标签为空名应返回 400', async ({ request }) => {
-    const res = await request.put(`${BASE_URL}/api/labels/${createdId}/rename`, { data: { name: '' } });
-    expect(res.status()).toBe(400);
+    const created = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-empty-rename' } });
+    expect(created.ok()).toBeTruthy();
+    const target = await created.json();
+    try {
+      const res = await request.put(`${BASE_URL}/api/labels/${target.id}/rename`, { data: { name: '' } });
+      expect(res.status()).toBe(400);
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+    }
   });
 
   test('异常 - 重命名标签与其他标签重名应返回 409', async ({ request }) => {
-    // create another label to collide with
-    await request.post(`${BASE_URL}/api/labels`, { data: { name: 'collider' } });
-    const res = await request.put(`${BASE_URL}/api/labels/${createdId}/rename`, { data: { name: 'collider' } });
-    expect(res.status()).toBe(409);
-    // clean up
-    const list = await (await request.get(`${BASE_URL}/api/labels`)).json();
-    const collider = list.find((l: any) => l.name === 'collider');
-    if (collider) await request.delete(`${BASE_URL}/api/labels/${collider.id}`);
+    const created = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-collide-target' } });
+    expect(created.ok()).toBeTruthy();
+    const target = await created.json();
+    try {
+      // create another label to collide with
+      await request.post(`${BASE_URL}/api/labels`, { data: { name: 'collider' } });
+      const res = await request.put(`${BASE_URL}/api/labels/${target.id}/rename`, { data: { name: 'collider' } });
+      expect(res.status()).toBe(409);
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+      // clean up
+      const list = await (await request.get(`${BASE_URL}/api/labels`)).json();
+      const collider = list.find((l: any) => l.name === 'collider');
+      if (collider) await request.delete(`${BASE_URL}/api/labels/${collider.id}`);
+    }
   });
 
   test('异常 - 禁用 manual 标签应返回 400', async ({ request }) => {
-    const res = await request.put(`${BASE_URL}/api/labels/${createdId}/disabled`, { data: { disabled: true } });
-    expect(res.status()).toBe(400);
+    const created = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-disable-target' } });
+    expect(created.ok()).toBeTruthy();
+    const target = await created.json();
+    try {
+      const res = await request.put(`${BASE_URL}/api/labels/${target.id}/disabled`, { data: { disabled: true } });
+      expect(res.status()).toBe(400);
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+    }
   });
 
   test('正常 - 删除 manual 标签后列表应不再包含它', async ({ request }) => {
-    const res = await request.delete(`${BASE_URL}/api/labels/${createdId}`);
-    expect(res.ok()).toBeTruthy();
-    // verify gone
-    const getRes = await request.get(`${BASE_URL}/api/labels`);
-    const labels = await getRes.json();
-    expect(labels.find((l: any) => l.id === createdId)).toBeUndefined();
+    const created = await request.post(`${BASE_URL}/api/labels`, { data: { name: 'e2e-delete-target' } });
+    expect(created.ok()).toBeTruthy();
+    const target = await created.json();
+    try {
+      const res = await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+      expect(res.ok()).toBeTruthy();
+      // verify gone
+      const getRes = await request.get(`${BASE_URL}/api/labels`);
+      const labels = await getRes.json();
+      expect(labels.find((l: any) => l.id === target.id)).toBeUndefined();
+    } finally {
+      await request.delete(`${BASE_URL}/api/labels/${target.id}`);
+    }
   });
 
   test('正常 - 按类型过滤 labels 应只返回该类型', async ({ request }) => {

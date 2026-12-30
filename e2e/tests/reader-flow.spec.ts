@@ -1557,6 +1557,11 @@ test.describe('Reader info popup', () => {
    * 覆盖：volumeInfo 为 null 的兜底渲染 + 图标恒显示
    */
   test('异常 - 卷信息不可用时浮窗应显示占位且图标不隐藏', async ({ request, page }) => {
+    // 自建失败标记前提：请求 zzz_broken_image 缩略图触发 THUMB 标记
+    const brokenSource = (await listVolumeRows(request)).find((v) => v.display_title === 'zzz_broken_image');
+    expect(brokenSource, '应存在 zzz_broken_image 卷').toBeDefined();
+    await request.get(`${BASE_URL}/api/volumes/${brokenSource!.id}/thumbnails/0`);
+
     const broken = (await listVolumeRows(request)).find((v) => v.failed);
     expect(broken, '应存在已标记失败的卷').toBeDefined();
 
