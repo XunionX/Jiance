@@ -551,13 +551,31 @@ build:
 # e2e 镜像 tag 按 ws 名派生：多 ws 并行构建互不覆盖，同 ws 恒定（构建与运行共用）
 JIANCE_E2E_IMAGE := jiance-e2e-$(shell printf '%s' '$(AGENT_WS_NAME)' | sha256sum | cut -c1-8)
 
+# 门禁分片并行数：默认 4，可 make test TEST_SHARDS=N 覆盖；合法性由 test 配方开头校验
+TEST_SHARDS ?= 4
+
 test:
 	cd frontend && pnpm build
 	docker build -f e2e/Containerfile -t $(JIANCE_E2E_IMAGE) .
 	# JIANCE_E2E_MODE / JIANCE_DATA_DIR 已由 Containerfile ENV 注入镜像（构建期写入），
 	# docker run 无需额外 -e 传递；global-setup 前置硬校验 JIANCE_E2E_MODE=container，
 	# 宿主机直连（npx playwright test）未设该变量即以非 0 退出，物理封死直连污染。
-	docker run --rm $(JIANCE_E2E_IMAGE)
+	@bash -c '\
+	SHARDS="$(TEST_SHARDS)"; \
+	case "$$SHARDS" in ""|*[!0-9]*) echo "错误: TEST_SHARDS 必须为正整数（当前值: $${SHARDS:-空}）" >&2; exit 1;; esac; \
+	if [ "$$SHARDS" -le 0 ]; then echo "错误: TEST_SHARDS 必须为正整数（当前值: $$SHARDS）" >&2; exit 1; fi; \
+	SHARDS=$$((10#$$SHARDS)); \
+	PIDS=(); \
+	for ((i=1; i<=$$SHARDS; i++)); do \
+		( set -o pipefail; docker run --rm $(JIANCE_E2E_IMAGE) --shard=$$i/$$SHARDS 2>&1 | sed -u "s#^#[shard $$i/$$SHARDS] #" ) & \
+		PIDS+=($$!); \
+	done; \
+	FAILED=(); \
+	for ((i=1; i<=$$SHARDS; i++)); do \
+		if ! wait $${PIDS[$$i - 1]}; then FAILED+=("shard $$i/$$SHARDS"); fi; \
+	done; \
+	if [ $${#FAILED[@]} -gt 0 ]; then echo "失败分片: $${FAILED[*]}" >&2; exit 1; fi; \
+	exit 0'
 
 # ---- license 头管理（addlicense 工具，make init 安装到 tools/addlicense/，gitignored）----
 ADDLICENSE := tools/addlicense/addlicense
