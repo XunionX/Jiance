@@ -137,7 +137,7 @@ function main(argv) {
     .flatMap((suite) => collectTests(suite, []))
     .map((test) => {
       const weight = weights[test.key];
-      return { ...test, weight: typeof weight === 'number' && weight > 0 ? weight : 1 };
+      return { ...test, weight: typeof weight === 'number' && weight > 0 ? weight : 100 };
     });
 
   const buckets = bucketLpt(tests, shards);

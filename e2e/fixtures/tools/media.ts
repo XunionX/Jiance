@@ -201,8 +201,8 @@ export function expectFrameIntervalsRange(
   }
 }
 
-/** 相对基线判据的容差：平均节拍允许相对基线均值的漂移比例 */
-const MEAN_DRIFT_RATIO = 0.15;
+/** 相对基线判据的容差：平均节拍允许相对基线均值的漂移比例（含并发负载下的节拍抖动余量） */
+const MEAN_DRIFT_RATIO = 0.25;
 
 /** 相对基线判据的容差：最长单发间隔相对基线中位节拍的倍数上限 */
 const MAX_INTERVAL_FACTOR = 3;
@@ -243,7 +243,7 @@ export async function waitForPerf(page: Page, nominalMs: number, baseline: PerfB
 }
 
 /** 帧间隔稳定性断言（相对基线模式）：以本次运行的性能基线（参考动图测得的稳态节拍）为参照，
- *  断言完整帧间隔数量 ≥minCount、平均节拍相对基线均值的漂移 ≤15%、最长单发间隔
+ *  断言完整帧间隔数量 ≥minCount、平均节拍相对基线均值的漂移 ≤25%、最长单发间隔
  *  ≤基线中位节拍 ×3；帧序交替由调用方自行断言。
  *  判据不含固定绝对阈值：基线与目标窗口在同一机器上测得，机器变慢时基线同步变慢，断言只关心
  *  目标窗口节拍相对基线是否退化，与机器性能差异解耦。

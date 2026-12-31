@@ -116,7 +116,7 @@ function matchCases(tests, names) {
 }
 
 function computeRatio(durationMs, baselineMs) {
-  return Math.max(0.01, Math.round((durationMs / baselineMs) * 100) / 100);
+  return Math.max(1, Math.round((durationMs / baselineMs) * 100));
 }
 
 function main(argv) {
@@ -175,7 +175,7 @@ function main(argv) {
       console.error(`错误: 结果中缺少用例耗时（${test.key}）`);
       process.exit(1);
     }
-    ratios.set(test.key, test.key === baseline.key ? 1 : computeRatio(durationMs, baselineMs));
+    ratios.set(test.key, test.key === baseline.key ? 100 : computeRatio(durationMs, baselineMs));
   }
 
   let existing = {};
@@ -188,7 +188,7 @@ function main(argv) {
     }
   }
 
-  const merged = { ...existing, [baseline.key]: 1 };
+  const merged = { ...existing, [baseline.key]: 100 };
   for (const [key, ratio] of ratios) {
     merged[key] = ratio;
   }
@@ -201,9 +201,9 @@ function main(argv) {
     process.exit(1);
   }
 
-  console.log(`基线: ${baseline.key} 耗时 ${baselineMs}ms → 比值 1`);
+  console.log(`基线: ${baseline.key} 耗时 ${baselineMs}ms → 基数 100`);
   for (const test of matched) {
-    console.log(`用例: ${test.key} 耗时 ${durations.get(test.key)}ms → 比值 ${ratios.get(test.key)}`);
+    console.log(`用例: ${test.key} 耗时 ${durations.get(test.key)}ms → 基数 ${ratios.get(test.key)}`);
   }
   console.log(`权重表已更新: ${WEIGHTS_PATH}`);
 }
