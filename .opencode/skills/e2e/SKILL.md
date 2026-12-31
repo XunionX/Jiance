@@ -12,12 +12,12 @@ description: 本仓库 e2e 的强制规范源（运行门禁与注意事项、�
 - 用例统一落 `e2e/tests/<module>.spec.ts`；同一模块多个关注面可拆多个 spec，文件名以模块名开头。
 - 用例名：`test('正常 - <功能> 在 <条件> 下应该 <结果>')` / `test('异常 - <功能> 在 <条件> 下应该 <结果>')`。
 - 选择器：`data-testid` 或语义化 `aria-label`，禁止 `class*=` 模糊匹配。
-- 设计文档 ↔ spec 对应关系见 `docs/README.md`。
+- 设计文档对应用到哪些 spec 见 `docs/README.md`；不要求每个 spec 都有对应设计文档。
 
 ## 1. 运行门禁与 E2E 注意事项（MUST）
 
 - **两种运行环境**（端口按命名端口解析（`agent-frontend` / `agent-backend`；`e2e-env.ts` 运行时解析：容器 18080 / 18081，ws 模式按 ws 名派生）；角色与阶段归属见 §2）：
-  - **容器门禁 `make test`**：全量回归门禁。
+  - **容器门禁 `make test`**：全量回归门禁。先由计划阶段（`e2e/shard-plan.mjs`，按 `e2e/shard-weights.json` 的 100 基数权值（整数）做用例级 LPT 分桶，写出各片 `--test-list` 并做覆盖校验）一次产出各分片列表，再由 N 个独立容器（默认 N=4，`TEST_SHARDS` 可调）各自 `--test-list` 并行执行；容器之间网络命名空间 / 数据目录 / 文件系统各自独立，互不共享状态。输出按行带 `[shard i/N] ` 前缀，任一 shard 失败则整体非 0 并点名失败分片。
   - **ws 调试 `make agent-e2e-dev` / `make agent-e2e-stop`**：在 ws 内起停一套供 e2e 用例运行的栈。服务与数据目录由 agent 起停与控制，e2e 只连接——`global-setup.ts` 探测不到 ws 后端即报错，不 spawn。
 - **放行校验单一事实源 = `e2e/e2e-env.ts`**：仅「容器模式（`JIANCE_E2E_MODE=container`）」或「工作区位于 `.agent-workspaces/<name>/` 之下」放行；在主工作区直连 `npx playwright test` 一律拒绝（越界运行时测试数据会写入项目代码或用户数据目录），校验早于任何网络操作。
 - **ws 模式数据目录**：`<ws>/.agent-workspace/e2e-data`，与手工调试的 `.agent-workspace` 物理分离；由 `make agent-e2e-dev` 指定给后端（`--data-dir`）。`agent-e2e-dev` 与 `agent-e2e-stop` **默认都清空**该目录，需要保留（续用 / 追查）时两条命令都加 `KEEP=1`。
@@ -25,7 +25,8 @@ description: 本仓库 e2e 的强制规范源（运行门禁与注意事项、�
   - `JIANCE_E2E_MODE=container`：容器模式标记（`e2e-env.ts` 据此判定放行；ws 模式不设置，按工作区路径判定）
   - `JIANCE_DATA_DIR=/tmp/jiance-e2e-data`：容器内隔离数据目录（容器入口以 `--data-dir` 传给后端），`db/jiance.db` 与 `thumbnails/` 均由后端从它派生；`global-teardown.ts` 整目录清理（ws 模式不清理，见下）
   - `JIANCE_FIXTURES_PATH`：基础组根（`e2e/fixtures/groups/base`，由 `global-setup.ts` 写入 env）；共享组布局、mtime 带与链位以 `e2e/fixtures/data/registry.ts` 为单一事实源
-- **`workers: 1`**——所有测试共享同一后端实例 / 数据库，不能并行。
+- **单个运行栈内 `workers: 1`**——同栈内用例共享同一后端实例 / 数据库，栈内串行；`fullyParallel: true` 使同一 spec 文件的用例可落不同分片（`beforeAll` / `afterAll` 在每个落到该文件的分片各执行一次）。门禁分片按权重表 LPT 到用例级（不依赖 Playwright 内置 `--shard`）。
+- **权重表维护**：`e2e/shard-weights.json` 键为 `<相对 testDir 的文件名> › <titlePath>`，值为 100 基数整数权值（`该用例耗时 ÷ 基线用例耗时 × 100` 取整，基线用例 = 100，最小 1）；基线用例 = `e2e/tests/baseline.spec.ts`。写 / 改动用例后在 ws 栈上跑 `node e2e/shard-weights.mjs <用例名…>`（执行基线 + 所给用例并更新对应用例权值）；未列用例缺省 100。
 - **后端设置总数固定（当前 6 个）**，修改后需同步 `api.spec.ts` 中的计数断言。
 
 ## 2. 开发与门禁流程（MUST）
